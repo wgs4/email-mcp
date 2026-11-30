@@ -6,8 +6,20 @@
  * any attachment work or SMTP send.
  */
 
-/** RFC 5322 line-length cap. Applied to the normalized `<id>` form. */
-const MAX_MESSAGE_ID_LENGTH = 998;
+/**
+ * Max bytes of the normalized `<id>` form.
+ *
+ * Nodemailer 8 folds a long In-Reply-To / References value onto a continuation
+ * line that starts with a space. RFC 5322 allows 998 bytes per line, excluding
+ * CRLF, so the id itself must be at most 997 bytes or that continuation is 999.
+ */
+const MAX_MESSAGE_ID_BYTES = 997;
+
+/**
+ * Printable ASCII (0x21-0x7E) except `<` and `>`.
+ * `!` to `;` is 0x21-0x3B, `=` is 0x3D, `?` to `~` is 0x3F-0x7E.
+ */
+const BARE_MESSAGE_ID = /^[!-;=?-~]+$/;
 
 /** Cap on References entries. Reject rather than truncate. */
 const MAX_REFERENCES = 100;
@@ -25,10 +37,11 @@ export interface ThreadHeaders {
  * Normalize one Message-ID to `<local@domain>`.
  *
  * Angle brackets are optional: `abc@host` and `<abc@host>` are the same id.
- * After trimming, the id must be a single token (no whitespace, no CR/LF),
- * must not contain `<` or `>` inside the id, and must have exactly one `@`
+ * After trimming, the id inside the brackets may contain only printable ASCII
+ * (0x21-0x7E) except `<` and `>`. That rejects whitespace, CR/LF, other
+ * controls (NUL, ESC, DEL), and non-ASCII. It must contain exactly one `@`
  * with text on both sides. The normalized form (brackets included) must be
- * at most 998 characters. Anything else throws — this is the header-injection
+ * at most 997 bytes. Anything else throws — this is the header-injection
  * gate, and it runs before a message is sent.
  */
 export function normalizeMessageId(id: string): string {
@@ -36,18 +49,15 @@ export function normalizeMessageId(id: string): string {
   if (trimmed.length === 0) {
     throw new Error('Invalid Message-ID: empty');
   }
-  if (trimmed.length > MAX_MESSAGE_ID_LENGTH) {
-    throw new Error(`Invalid Message-ID: exceeds ${MAX_MESSAGE_ID_LENGTH} characters`);
-  }
 
   const bare = trimmed.startsWith('<') && trimmed.endsWith('>') ? trimmed.slice(1, -1) : trimmed;
 
   if (bare.length === 0) {
     throw new Error('Invalid Message-ID: empty');
   }
-  if (/\s/.test(bare) || bare.includes('<') || bare.includes('>')) {
+  if (!BARE_MESSAGE_ID.test(bare)) {
     throw new Error(
-      'Invalid Message-ID: must be a single token with no whitespace, CR/LF, or angle brackets',
+      'Invalid Message-ID: must be printable ASCII (0x21-0x7E) with no whitespace, controls, or angle brackets',
     );
   }
 
@@ -57,8 +67,8 @@ export function normalizeMessageId(id: string): string {
   }
 
   const normalized = `<${bare}>`;
-  if (normalized.length > MAX_MESSAGE_ID_LENGTH) {
-    throw new Error(`Invalid Message-ID: exceeds ${MAX_MESSAGE_ID_LENGTH} characters`);
+  if (Buffer.byteLength(normalized) > MAX_MESSAGE_ID_BYTES) {
+    throw new Error(`Invalid Message-ID: exceeds ${MAX_MESSAGE_ID_BYTES} bytes`);
   }
   return normalized;
 }

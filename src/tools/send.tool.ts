@@ -82,16 +82,16 @@ export default function registerSendTools(
         validateInputLength(params.body, 5_000_000, 'Body');
 
         // Threading is resolved and validated BEFORE attachments and SMTP.
-        // A bad Message-ID, a missing original id, or mixing replyToEmailId
-        // with explicit headers throws here, so nothing is sent.
-        if (
-          params.replyToEmailId &&
-          (params.inReplyTo !== undefined || params.references !== undefined)
-        ) {
-          throw new Error('use either replyToEmailId or inReplyTo/references, not both');
-        }
-
-        if (params.replyToEmailId) {
+        // A bad Message-ID, a blank replyToEmailId, a missing original id, or
+        // mixing replyToEmailId with explicit headers throws here, so nothing
+        // is sent. Presence is `!== undefined`: "" is supplied, not omitted.
+        if (params.replyToEmailId !== undefined) {
+          if (params.replyToEmailId.trim() === '') {
+            throw new Error('replyToEmailId must not be empty');
+          }
+          if (params.inReplyTo !== undefined || params.references !== undefined) {
+            throw new Error('use either replyToEmailId or inReplyTo/references, not both');
+          }
           const original = await imapService.getEmail(
             params.account,
             params.replyToEmailId,

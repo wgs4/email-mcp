@@ -194,4 +194,108 @@ describe('send_email threading', () => {
     expect(smtpService.sendEmail).not.toHaveBeenCalled();
     expect(imapService.resolveAttachmentsForSend).not.toHaveBeenCalled();
   });
+
+  it.each([
+    '',
+    '   ',
+    '\t',
+    '\n',
+    ' \t\r\n ',
+  ])('rejects blank replyToEmailId %j before lookup, attachments, or send', async (replyToEmailId) => {
+    const result = await sendTool.handler({
+      ...baseArgs,
+      replyToEmailId,
+      attachments: [pendingAttachment],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/replyToEmailId must not be empty/);
+    expect(imapService.getEmail).not.toHaveBeenCalled();
+    expect(imapService.resolveAttachmentsForSend).not.toHaveBeenCalled();
+    expect(smtpService.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('sends with inReplyTo only and records the thread on the audit line', async () => {
+    const result = await sendTool.handler({
+      ...baseArgs,
+      subject: 'Project update',
+      inReplyTo: 'abc@example.com',
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(imapService.getEmail).not.toHaveBeenCalled();
+    expect(smtpService.sendEmail).toHaveBeenCalledWith(
+      'test',
+      expect.objectContaining({
+        subject: 'Project update',
+        inReplyTo: '<abc@example.com>',
+        references: ['<abc@example.com>'],
+      }),
+    );
+    expect(audit.log).toHaveBeenCalledWith(
+      'send_email',
+      'test',
+      expect.objectContaining({
+        to: ['recipient@example.com'],
+        subject: 'Project update',
+        inReplyTo: '<abc@example.com>',
+      }),
+      'ok',
+    );
+    expect(result.content[0].text).toContain('In-Reply-To: <abc@example.com>');
+    expect(result.content[0].text).toContain('Subject: Project update');
+  });
+
+  it('derives In-Reply-To from the last reference when only references are given', async () => {
+    const result = await sendTool.handler({
+      ...baseArgs,
+      references: ['older@example.com', '<newer@example.com>'],
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(smtpService.sendEmail).toHaveBeenCalledWith(
+      'test',
+      expect.objectContaining({
+        subject: 'Re: Project',
+        inReplyTo: '<newer@example.com>',
+        references: ['<older@example.com>', '<newer@example.com>'],
+      }),
+    );
+    expect(audit.log).toHaveBeenCalledWith(
+      'send_email',
+      'test',
+      expect.objectContaining({ inReplyTo: '<newer@example.com>' }),
+      'ok',
+    );
+    expect(result.content[0].text).toContain('In-Reply-To: <newer@example.com>');
+  });
+
+  it('passes both explicit threading fields through without inventing entries', async () => {
+    const result = await sendTool.handler({
+      ...baseArgs,
+      inReplyTo: 'mine@example.com',
+      references: ['<older@example.com>'],
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(smtpService.sendEmail).toHaveBeenCalledWith(
+      'test',
+      expect.objectContaining({
+        subject: 'Re: Project',
+        inReplyTo: '<mine@example.com>',
+        references: ['<older@example.com>'],
+      }),
+    );
+    expect(audit.log).toHaveBeenCalledWith(
+      'send_email',
+      'test',
+      expect.objectContaining({
+        subject: 'Re: Project',
+        inReplyTo: '<mine@example.com>',
+      }),
+      'ok',
+    );
+    expect(result.content[0].text).toContain('In-Reply-To: <mine@example.com>');
+    expect(result.content[0].text).not.toContain('<older@example.com>');
+  });
 });

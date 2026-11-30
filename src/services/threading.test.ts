@@ -1,3 +1,5 @@
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+
 import { buildThreadHeaders, normalizeMessageId, threadHeadersFromOriginal } from './threading.js';
 
 describe('normalizeMessageId', () => {
@@ -11,11 +13,13 @@ describe('normalizeMessageId', () => {
     expect(normalizeMessageId('  <abc@host>  ')).toBe('<abc@host>');
   });
 
-  it('accepts a normalized id of exactly 998 characters', () => {
-    const bare = `${'a'.repeat(994)}@b`;
-    expect(bare.length).toBe(996);
-    expect(normalizeMessageId(bare)).toBe(`<${bare}>`);
-    expect(normalizeMessageId(`<${bare}>`).length).toBe(998);
+  it('accepts a normalized id of exactly 997 bytes', () => {
+    const bare = `${'a'.repeat(993)}@b`;
+    expect(Buffer.byteLength(bare)).toBe(995);
+    const normalized = normalizeMessageId(bare);
+    expect(normalized).toBe(`<${bare}>`);
+    expect(Buffer.byteLength(normalized)).toBe(997);
+    expect(Buffer.byteLength(normalizeMessageId(`<${bare}>`))).toBe(997);
   });
 
   it.each([
@@ -35,16 +39,60 @@ describe('normalizeMessageId', () => {
     ['abc@host>', 'angle brackets'],
     ['<<abc@host>>', 'angle brackets'],
     ['<abc@host> <other@host>', 'single token'],
+    ['a\u0000@host', 'NUL'],
+    ['a\u001b@host', 'ESC'],
+    ['a\u007f@host', 'DEL'],
+    ['ü@host', 'Unicode letter'],
   ])('rejects %j', (input) => {
     expect(() => normalizeMessageId(input)).toThrow(/Invalid Message-ID/);
   });
 
-  it('rejects an id whose normalized form exceeds 998 characters', () => {
-    const bare = `${'a'.repeat(995)}@b`;
-    expect(bare.length).toBe(997);
-    expect(() => normalizeMessageId(bare)).toThrow(/998/);
-    expect(() => normalizeMessageId(`<${bare}>`)).toThrow(/998/);
-    expect(() => normalizeMessageId(`${'a'.repeat(997)}@b`)).toThrow(/998/);
+  it('rejects controls and non-ASCII that are not whitespace', () => {
+    expect(() => normalizeMessageId('ab\u0000c@host')).toThrow(/printable ASCII/);
+    expect(() => normalizeMessageId('<a\u001b@host>')).toThrow(/printable ASCII/);
+    expect(() => normalizeMessageId('a\u007f@host')).toThrow(/printable ASCII/);
+    expect(() => normalizeMessageId('café@host')).toThrow(/printable ASCII/);
+  });
+
+  it('rejects a normalized id of 998 bytes (the fold would be 999)', () => {
+    const bare = `${'a'.repeat(994)}@b`;
+    expect(Buffer.byteLength(`<${bare}>`)).toBe(998);
+    expect(() => normalizeMessageId(bare)).toThrow(/997/);
+    expect(() => normalizeMessageId(`<${bare}>`)).toThrow(/997/);
+  });
+
+  it('keeps MailComposer header lines within 998 bytes at the 997-byte cap', async () => {
+    const inReplyTo = normalizeMessageId(`${'a'.repeat(993)}@b`);
+    const other = normalizeMessageId(`${'c'.repeat(993)}@d`);
+    expect(Buffer.byteLength(inReplyTo)).toBe(997);
+    expect(Buffer.byteLength(other)).toBe(997);
+
+    const raw = await new Promise<Buffer>((resolve, reject) => {
+      new MailComposer({
+        from: 'Test User <test@example.com>',
+        to: 'recipient@example.com',
+        subject: 'Boundary',
+        text: 'Body',
+        inReplyTo,
+        references: `${inReplyTo} ${other}`,
+      })
+        .compile()
+        .build((err: Error | null, message: Buffer) => {
+          if (err) reject(err);
+          else resolve(message);
+        });
+    });
+
+    const headerEnd = raw.indexOf('\r\n\r\n');
+    const header = raw.subarray(0, headerEnd).toString('latin1');
+    const lineBytes = header.split('\r\n').map((line) => Buffer.byteLength(line, 'latin1'));
+
+    expect(lineBytes.length).toBeGreaterThan(0);
+    expect(Math.max(...lineBytes)).toBeLessThanOrEqual(998);
+    // The folded value line is a leading space plus the 997-byte id.
+    expect(lineBytes).toContain(998);
+    expect(header).toContain(inReplyTo);
+    expect(header).toContain(other);
   });
 });
 
