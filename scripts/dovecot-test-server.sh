@@ -2,15 +2,15 @@
 #
 # Manage the disposable Dovecot 2.3 test server used by the integration tests.
 #
-# The Docker daemon is remote (beelink-docker), so the build context is uploaded
-# by `docker build`; no host bind mounts are used. `up` also generates the
+# The Docker daemon may be remote, so the build context is uploaded by
+# `docker build`; no host bind mounts are used. `up` also generates the
 # disposable ed25519 key pair used by the doveadm integration tests.
 #
 # Usage: scripts/dovecot-test-server.sh up|down|status|logs
 #
 # Environment overrides:
-#   DOVECOT_TEST_CONTEXT   Docker context (default: beelink-docker)
-#   DOVECOT_TEST_BIND      Host address to publish on (default: 192.168.1.196)
+#   DOVECOT_TEST_CONTEXT   Docker context (default: default, i.e. the current context)
+#   DOVECOT_TEST_BIND      Host address to publish on (default: 127.0.0.1)
 #   DOVECOT_TEST_PORT      IMAP host port (default: 31143)
 #   DOVECOT_TEST_SSH_PORT  SSH host port (default: 31022)
 set -euo pipefail
@@ -18,8 +18,8 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/.." && pwd)
 
-DOVECOT_TEST_CONTEXT=${DOVECOT_TEST_CONTEXT:-beelink-docker}
-DOVECOT_TEST_BIND=${DOVECOT_TEST_BIND:-192.168.1.196}
+DOVECOT_TEST_CONTEXT=${DOVECOT_TEST_CONTEXT:-default}
+DOVECOT_TEST_BIND=${DOVECOT_TEST_BIND:-127.0.0.1}
 DOVECOT_TEST_PORT=${DOVECOT_TEST_PORT:-31143}
 DOVECOT_TEST_SSH_PORT=${DOVECOT_TEST_SSH_PORT:-31022}
 
@@ -45,8 +45,8 @@ Usage: scripts/dovecot-test-server.sh up|down|status|logs
   logs    Print the last 200 lines of container logs.
 
 Environment:
-  DOVECOT_TEST_CONTEXT   Docker context (default: beelink-docker)
-  DOVECOT_TEST_BIND      Host address to publish on (default: 192.168.1.196)
+  DOVECOT_TEST_CONTEXT   Docker context (default: default, i.e. the current context)
+  DOVECOT_TEST_BIND      Host address to publish on (default: 127.0.0.1)
   DOVECOT_TEST_PORT      IMAP host port (default: 31143)
   DOVECOT_TEST_SSH_PORT  SSH host port (default: 31022)
 EOF

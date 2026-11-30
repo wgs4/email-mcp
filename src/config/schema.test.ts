@@ -233,7 +233,7 @@ describe('DoveadmConfigSchema', () => {
   it('accepts ssh_port, identity_file and source_users', () => {
     const c = DoveadmConfigSchema.parse({
       enabled: true,
-      ssh_host: 'itdept@192.168.1.196',
+      ssh_host: 'itdept@mail.example.com',
       ssh_port: 23500,
       doveadm_path: '/usr/bin/doveadm',
       identity_file: '~/.ssh/id_ed25519',
@@ -388,7 +388,7 @@ describe('MasterUserConfigSchema (nested)', () => {
   });
 
   it('allows plaintext only with the opt-in on a private/loopback host', () => {
-    for (const host of ['127.0.0.1', 'localhost', '192.168.1.196', '10.0.0.5']) {
+    for (const host of ['127.0.0.1', 'localhost', '172.16.0.5', '10.0.0.5']) {
       const c = MasterUserConfigSchema.parse({
         enabled: true,
         username: 'mcp',

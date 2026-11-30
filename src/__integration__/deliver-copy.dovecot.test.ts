@@ -8,7 +8,7 @@
  * script. The suite is skipped unless EMAIL_MCP_DOVECOT_TEST_HOST is set:
  *
  *   scripts/dovecot-test-server.sh up
- *   EMAIL_MCP_DOVECOT_TEST_HOST=192.168.1.196 pnpm test:integration:dovecot
+ *   EMAIL_MCP_DOVECOT_TEST_HOST=<docker-host> pnpm test:integration:dovecot
  *   scripts/dovecot-test-server.sh down
  *
  * Requires the parallel feat/deliver-to-mailbox module

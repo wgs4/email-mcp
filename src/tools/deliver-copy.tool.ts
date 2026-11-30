@@ -108,7 +108,7 @@ export default function registerDeliverCopyTool(
       ),
       destAddress: z
         .string()
-        .describe('Target mailbox owner, e.g. melissa@example.com (domain must be allowlisted)'),
+        .describe('Target mailbox owner, e.g. colleague@example.com (domain must be allowlisted)'),
       destMailbox: z
         .string()
         .default('INBOX')

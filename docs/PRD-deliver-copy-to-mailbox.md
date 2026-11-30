@@ -142,9 +142,9 @@ JSON result:
 
 ## 6. Test environment (required)
 
-- Docker Dovecot 2.3.x test server on `beelink-docker`, container `email-mcp-test-dovecot`, IMAP
-  (plain, no TLS) published on `192.168.1.196:31143` only. Files in `test/dovecot/` (Dockerfile,
-  dovecot.conf, users, master-users), built on the Beelink (`docker --context beelink-docker build`).
+- Docker Dovecot 2.3.x test server on the Docker host, container `email-mcp-test-dovecot`, IMAP
+  (plain, no TLS) published on `<docker-host>:31143` only. Files in `test/dovecot/` (Dockerfile,
+  dovecot.conf, users, master-users), built with `docker --context <docker-context> build`.
   Script `scripts/dovecot-test-server.sh up|down|status`.
 - Fake users only (all clearly fake passwords): `alice@test.local`, `bob@test.local`,
   `carol@other.example` (domain NOT on the allowlist). Master user `mcpmaster`.
@@ -168,5 +168,5 @@ JSON result:
 
 ## 8. Acceptance
 
-Unit tests, lint, typecheck, `format:check` pass; Dovecot integration tests pass against the Beelink
+Unit tests, lint, typecheck, `format:check` pass; Dovecot integration tests pass against the Docker host
 container; existing tests unchanged and passing.

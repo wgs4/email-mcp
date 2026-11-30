@@ -334,7 +334,7 @@ default_method = "doveadm"
 
 [mailbox_delivery.doveadm]
 enabled = true
-ssh_host = "itdept@192.168.1.196"
+ssh_host = "itdept@mail.example.com"
 ssh_port = 23500
 doveadm_path = "/usr/bin/doveadm"
 connect_timeout_seconds = 5
@@ -366,7 +366,7 @@ verify_ssl = false
       defaultMethod: 'doveadm',
       doveadm: {
         enabled: true,
-        sshHost: 'itdept@192.168.1.196',
+        sshHost: 'itdept@mail.example.com',
         sshPort: 23500,
         doveadmPath: '/usr/bin/doveadm',
         connectTimeoutSeconds: 5,
@@ -459,7 +459,7 @@ username = "mcp-deliver"
 allow_insecure_auth = true
 
 [mailbox_delivery.master_user.imap]
-host = "192.168.1.196"
+host = "127.0.0.1"
 port = 143
 tls = false
 starttls = false

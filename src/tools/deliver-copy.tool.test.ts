@@ -107,7 +107,7 @@ function result(
     error_message: null,
     source_account: 'wgs-usa',
     source_mailbox: 'INBOX',
-    dest_address: 'melissa@example.com',
+    dest_address: 'colleague@example.com',
     dest_mailbox: 'INBOX',
     mark_unread: true,
     results: [item()],
@@ -143,7 +143,7 @@ describe('deliver_copy_to_mailbox tool', () => {
     expect(tool.name).toBe('deliver_copy_to_mailbox');
     const parsed = schema.parse({
       sourceAccount: 'wgs-usa',
-      destAddress: 'melissa@example.com',
+      destAddress: 'colleague@example.com',
       emailIds: '5',
     });
     expect(parsed).toMatchObject({
@@ -186,7 +186,7 @@ describe('deliver_copy_to_mailbox tool', () => {
       sourceAccount: 'wgs-usa',
       sourceMailbox: ' INBOX ',
       destMailbox: ' INBOX.Archive ',
-      destAddress: 'melissa@example.com',
+      destAddress: 'colleague@example.com',
       emailIds: '5',
       markUnread: true,
       confirm: false,
@@ -215,7 +215,7 @@ describe('deliver_copy_to_mailbox tool', () => {
     const r = await tools[0].handler({
       sourceAccount: 'wgs-usa',
       sourceMailbox: 'INBOX',
-      destAddress: 'melissa@example.com',
+      destAddress: 'colleague@example.com',
       destMailbox: 'INBOX',
       emailIds: ['5', '6'],
       markUnread: true,
@@ -225,7 +225,7 @@ describe('deliver_copy_to_mailbox tool', () => {
     expect(r.isError).toBeUndefined();
     const [header, json] = r.content[0].text.split('\n\n');
     expect(header).toContain(
-      '[imap_master] Dry run: 1 would be copied to melissa@example.com INBOX',
+      '[imap_master] Dry run: 1 would be copied to colleague@example.com INBOX',
     );
     expect(header).toContain('1 already present');
     expect(header).toContain('Call again with confirm=true');
@@ -254,7 +254,7 @@ describe('deliver_copy_to_mailbox tool', () => {
     const r = await tools[0].handler({
       sourceAccount: 'wgs-usa',
       sourceMailbox: 'INBOX',
-      destAddress: 'melissa@example.com',
+      destAddress: 'colleague@example.com',
       destMailbox: 'INBOX',
       emailIds: ['5', '6'],
       markUnread: true,
@@ -282,7 +282,7 @@ describe('deliver_copy_to_mailbox tool', () => {
     const r = await tools[0].handler({
       sourceAccount: 'wgs-usa',
       sourceMailbox: 'INBOX',
-      destAddress: 'melissa@example.com',
+      destAddress: 'colleague@example.com',
       destMailbox: 'INBOX',
       emailIds: '5',
       markUnread: true,

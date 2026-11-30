@@ -555,7 +555,7 @@ The tests use a disposable container on the remote Docker host. It exposes IMAP 
 
 ```bash
 scripts/dovecot-test-server.sh up
-EMAIL_MCP_DOVECOT_TEST_HOST=192.168.1.196 pnpm test:integration:dovecot
+EMAIL_MCP_DOVECOT_TEST_HOST=<docker-host> pnpm test:integration:dovecot
 scripts/dovecot-test-server.sh status
 scripts/dovecot-test-server.sh down
 ```
@@ -570,7 +570,7 @@ EMAIL_MCP_DOVECOT_TEST_SSH_KEY=test/dovecot/.keys/id_ed25519
 
 JUnit and JSON output land in `reports/dovecot-results.xml` and `reports/dovecot-results.json`.
 
-The container publishes only `192.168.1.196:31143` and `192.168.1.196:31022`. The image is Debian
+The container publishes only `<docker-host>:31143` and `<docker-host>:31022`. The image is Debian
 bookworm with Dovecot 2.3.19: the official `dovecot/dovecot:2.3.21` image is bullseye-based and its
 security archive no longer serves the `openssh-server` and `sudo` packages apt needs. The doveadm
 behaviour the tests rely on is the 2.3 series behaviour. `itdept` has the raw root-equivalent rule;

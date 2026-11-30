@@ -127,7 +127,7 @@ const BASE_ARGS: DeliverArgs = {
   sourceAccount: 'wgs-usa',
   sourceMailbox: 'INBOX',
   emailIds: ['5'],
-  destAddress: 'melissa@example.com',
+  destAddress: 'colleague@example.com',
   destMailbox: 'INBOX',
   markUnread: true,
   confirm: false,
@@ -137,15 +137,15 @@ describe('validateDestAddress', () => {
   const allowed = ['example.com'];
 
   it('accepts a valid address and lower-cases it', () => {
-    expect(validateDestAddress(' Melissa@EXAMPLE.com ', allowed)).toEqual({
+    expect(validateDestAddress(' Colleague@EXAMPLE.com ', allowed)).toEqual({
       ok: true,
-      address: 'melissa@example.com',
+      address: 'colleague@example.com',
     });
   });
 
   it.each([
-    'melissa',
-    'melissa@',
+    'colleague',
+    'colleague@',
     '@example.com',
     'mel isa@example.com',
     'a@b@example.com',
@@ -158,7 +158,7 @@ describe('validateDestAddress', () => {
   });
 
   it('refuses a domain that is not on the exact allowlist', () => {
-    const r = validateDestAddress('melissa@other.example', allowed);
+    const r = validateDestAddress('colleague@other.example', allowed);
     expect(r.ok).toBe(false);
     if (!r.ok) {
       expect(r.kind).toBe(ERROR_KIND.DEST_DOMAIN_NOT_ALLOWED);
@@ -166,7 +166,7 @@ describe('validateDestAddress', () => {
   });
 
   it('refuses a subdomain of an allowed domain', () => {
-    const r = validateDestAddress('melissa@sub.example.com', allowed);
+    const r = validateDestAddress('colleague@sub.example.com', allowed);
     expect(r.ok).toBe(false);
     if (!r.ok) {
       expect(r.kind).toBe(ERROR_KIND.DEST_DOMAIN_NOT_ALLOWED);
@@ -174,9 +174,9 @@ describe('validateDestAddress', () => {
   });
 
   it('compares the allowlist case-insensitively', () => {
-    expect(validateDestAddress('melissa@example.com', ['EXAMPLE.COM'])).toEqual({
+    expect(validateDestAddress('colleague@example.com', ['EXAMPLE.COM'])).toEqual({
       ok: true,
-      address: 'melissa@example.com',
+      address: 'colleague@example.com',
     });
   });
 });
@@ -200,14 +200,14 @@ describe('filterFlags', () => {
 
 describe('buildMasterLoginUser', () => {
   it('builds <dest><separator><master>', () => {
-    expect(buildMasterLoginUser('melissa@example.com', '*', 'mcpmaster')).toBe(
-      'melissa@example.com*mcpmaster',
+    expect(buildMasterLoginUser('colleague@example.com', '*', 'mcpmaster')).toBe(
+      'colleague@example.com*mcpmaster',
     );
   });
 
   it('honours a different separator', () => {
-    expect(buildMasterLoginUser('melissa@example.com', '+', 'mcpmaster')).toBe(
-      'melissa@example.com+mcpmaster',
+    expect(buildMasterLoginUser('colleague@example.com', '+', 'mcpmaster')).toBe(
+      'colleague@example.com+mcpmaster',
     );
   });
 });
@@ -316,7 +316,7 @@ describe('MailboxDeliverer', () => {
   });
 
   it('rejects a domain outside the allowlist', async () => {
-    const r = await deliverer.deliver({ ...BASE_ARGS, destAddress: 'melissa@other.example' });
+    const r = await deliverer.deliver({ ...BASE_ARGS, destAddress: 'colleague@other.example' });
 
     expect(r.success).toBe(false);
     expect(r.error_kind).toBe(ERROR_KIND.DEST_DOMAIN_NOT_ALLOWED);
@@ -360,7 +360,7 @@ describe('MailboxDeliverer', () => {
 
     const options = createClient.mock.calls[0][0] as ImapFlowOptions;
     expect(options.auth).toEqual({
-      user: 'melissa@example.com*mcpmaster',
+      user: 'colleague@example.com*mcpmaster',
       pass: PASSWORD,
     });
     expect(options.logger).toBe(false);
@@ -616,7 +616,7 @@ describe('MailboxDeliverer', () => {
         source_mailbox: 'INBOX',
         source_uid: 5,
         message_id: MESSAGE_ID,
-        dest_address: 'melissa@example.com',
+        dest_address: 'colleague@example.com',
         dest_mailbox: 'INBOX',
         status: 'copied',
         dest_uid: 900,
@@ -637,7 +637,7 @@ describe('MailboxDeliverer', () => {
       'wgs-usa',
       {
         source_mailbox: 'INBOX',
-        dest_address: 'melissa@example.com',
+        dest_address: 'colleague@example.com',
         dest_mailbox: 'INBOX',
         dry_run: true,
         count: 1,
@@ -785,7 +785,7 @@ describe('MailboxDeliverer', () => {
       masterUser: {
         ...MASTER_CONFIG,
         imap: {
-          host: '192.168.1.196',
+          host: '127.0.0.1',
           port: 143,
           tls: false,
           starttls: true,
@@ -809,7 +809,7 @@ describe('MailboxDeliverer', () => {
         ...MASTER_CONFIG,
         allowInsecureAuth: false,
         imap: {
-          host: '192.168.1.196',
+          host: '127.0.0.1',
           port: 143,
           tls: false,
           starttls: false,
