@@ -181,11 +181,17 @@ export function extractDoveadmMessageId(stdout: Buffer | string): string | null 
   return match ? match[0] : null;
 }
 
-/** `doveadm search` prints one UID per line. Tolerate blank/odd lines. */
+/**
+ * `doveadm search` prints `mailbox-guid<TAB>uid` per line with the default
+ * formatter (`username<TAB>mailbox-guid<TAB>uid` for a wildcard `-u`), so the
+ * UID is the LAST token. A bare UID is accepted too for formatter variations
+ * and for unit-test fixtures.
+ */
 export function parseDoveadmUids(stdout: Buffer | string): number[] {
   const text = typeof stdout === 'string' ? stdout : stdout.toString('utf-8');
   return text.split(/\r?\n/).reduce<number[]>((uids, line) => {
-    const value = line.trim();
+    const tokens = line.trim().split(/\s+/);
+    const value = tokens[tokens.length - 1];
     if (/^\d+$/.test(value)) {
       const uid = Number.parseInt(value, 10);
       if (Number.isInteger(uid) && uid > 0) {

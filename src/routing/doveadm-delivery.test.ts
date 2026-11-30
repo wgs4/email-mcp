@@ -362,8 +362,16 @@ describe('doveadm output helpers', () => {
     expect(extractDoveadmMessageId('hdr.message-id: NIL')).toBeNull();
   });
 
-  it('parses UIDs and ignores blank/odd lines', () => {
+  it("parses bare UIDs and doveadm's default guid<TAB>uid output", () => {
     expect(parseDoveadmUids('900\n901\n\nnot-a-uid\n0\n')).toEqual([900, 901]);
+    expect(
+      parseDoveadmUids(
+        '3a94c928d66ebe4bda04000015811c6a\t900\n3a94c928d66ebe4bda04000015811c6a\t901\n',
+      ),
+    ).toEqual([900, 901]);
+    expect(parseDoveadmUids('bob@test.local\t3a94c928d66ebe4bda04000015811c6a\t42\n')).toEqual([
+      42,
+    ]);
   });
 });
 
