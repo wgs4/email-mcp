@@ -98,6 +98,19 @@ export function buildDoveadmCommand(
     );
   }
   assertDoveadmPath(doveadmPath);
+  // The only message IDs this builder may send are the ones the IMAP fetch
+  // produced; enforce the RFC 5322 angle-bracket shape at the command boundary.
+  args.forEach((arg, index) => {
+    if (arg === 'Message-ID') {
+      const value = args[index + 1];
+      if (value === undefined || !MESSAGE_ID_RE.test(value)) {
+        throw new MaildirRemoteError(
+          'Refusing to pass an invalid Message-ID to doveadm.',
+          'unsafe_argument',
+        );
+      }
+    }
+  });
   const quoted = args.map(shQuote).join(' ');
   return `LC_ALL=C sudo -n ${shQuote(doveadmPath)} ${subcommand}${quoted ? ` ${quoted}` : ''}`;
 }
@@ -300,7 +313,7 @@ export function assertDoveadmTransport(
   context: string,
   doveadmPath: string,
 ): void {
-  if (/^sudo: /m.test(result.stderr)) {
+  if (/^\s*sudo: /m.test(result.stderr)) {
     throw new MoveError(
       ERROR_KIND.SUDO_DENIED,
       `${context}: the mail server refused sudo (${firstLine(result.stderr)}). ` +

@@ -274,6 +274,20 @@ describe('buildDoveadmCommand', () => {
     expect(() => buildDoveadmCommand('/usr/bin/doveadm', 'fetch', [value])).toThrow();
   });
 
+  it('refuses a Message-ID argument outside the angle-bracket shape', () => {
+    expect(() =>
+      buildDoveadmCommand('/usr/bin/doveadm', 'search', [
+        '-u',
+        'bob@example.com',
+        'mailbox',
+        'INBOX',
+        'header',
+        'Message-ID',
+        'not-a-message-id',
+      ]),
+    ).toThrow(/Message-ID/);
+  });
+
   it('refuses a subcommand outside the closed list', () => {
     expect(() =>
       buildDoveadmCommand('/usr/bin/doveadm', 'expunge' as DoveadmSubcommand, []),

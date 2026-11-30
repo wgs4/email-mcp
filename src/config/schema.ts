@@ -311,6 +311,9 @@ export const DoveadmConfigSchema = z.object({
     .refine((p) => p === '~' || p.startsWith('~/') || p.startsWith('/'), {
       message: 'mailbox_delivery.doveadm.identity_file must be an absolute path or start with ~/',
     })
+    .refine((p) => !p.split('/').some((seg) => seg === '..'), {
+      message: 'mailbox_delivery.doveadm.identity_file must not contain ".." segments',
+    })
     .optional(),
   /** Source account name → Dovecot login name, when they differ. */
   source_users: z.record(z.string().min(1), z.string().min(1)).default({}),
