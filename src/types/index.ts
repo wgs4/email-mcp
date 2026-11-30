@@ -179,6 +179,13 @@ export interface AppConfig {
    * only when `enabled` is true.
    */
   maildir?: MaildirConfig;
+  /**
+   * Dovecot master-user login (`[master_user]` in config.toml). Undefined when
+   * the section is absent. `deliver_copy_to_mailbox` is registered only when
+   * `enabled` is true. The password is never stored here — see
+   * `resolveMasterPassword()`.
+   */
+  masterUser?: MasterUserConfig;
 }
 
 /** Camel-cased `[maildir]` section. See docs/maildir-search.md. */
@@ -200,6 +207,22 @@ export interface MaildirConfig {
   maxMessageBytes: number;
   maxBodyChars: number;
   concurrency: number;
+}
+
+/** Camel-cased `[master_user]` section. The password is resolved at call time. */
+export interface MasterUserConfig {
+  enabled: boolean;
+  /** Dovecot master user account name. */
+  username: string;
+  /** Path to the password file, with `~` expanded by the loader. */
+  passwordFile?: string;
+  /** Dovecot `auth_master_user_separator`. */
+  separator: string;
+  /** Exact, lower-cased domains this tool may deliver into. */
+  allowedDomains: string[];
+  maxMessages: number;
+  /** Optional master-login IMAP server; absent = the source account's imap. */
+  imap?: ImapConfig;
 }
 
 // ---------------------------------------------------------------------------

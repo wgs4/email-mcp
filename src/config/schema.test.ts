@@ -3,6 +3,7 @@ import {
   AppConfigFileSchema,
   ImapConfigSchema,
   MaildirConfigSchema,
+  MasterUserConfigSchema,
   SettingsSchema,
   SmtpConfigSchema,
 } from './schema.js';
@@ -211,5 +212,73 @@ describe('MaildirConfigSchema', () => {
     });
     expect(c.allowed_domains).toEqual(['wgsusa.com']);
     expect(c.excluded_users).toEqual(['bart@wgsusa.com']);
+  });
+});
+
+describe('MasterUserConfigSchema', () => {
+  it('is disabled by default with safe defaults', () => {
+    const c = MasterUserConfigSchema.parse({ username: 'mcp-deliver' });
+    expect(c).toMatchObject({
+      enabled: false,
+      separator: '*',
+      allowed_domains: [],
+      max_messages: 50,
+    });
+  });
+
+  it('is optional in the app config', () => {
+    const r = AppConfigFileSchema.parse({ accounts: [validAccount()] });
+    expect(r.master_user).toBeUndefined();
+  });
+
+  it('accepts a full section including an optional imap block', () => {
+    const c = MasterUserConfigSchema.parse({
+      enabled: true,
+      username: 'mcp-deliver',
+      password_file: '~/.config/email-mcp/master-user.pass',
+      separator: '*',
+      allowed_domains: ['WGSUSA.com'],
+      max_messages: 25,
+      imap: { host: 'mail.example.com', port: 143, tls: false, starttls: true },
+    });
+    expect(c.allowed_domains).toEqual(['wgsusa.com']);
+    expect(c.imap).toMatchObject({ host: 'mail.example.com', port: 143, tls: false });
+  });
+
+  it.each([
+    ['empty username', { username: '' }],
+    ['username with a space', { username: 'mcp deliver' }],
+    ['username with a slash', { username: 'mcp/deliver' }],
+    ['username longer than 128 chars', { username: 'x'.repeat(129) }],
+  ])('rejects %s', (_label, input) => {
+    expect(() => MasterUserConfigSchema.parse(input)).toThrow();
+  });
+
+  it.each([
+    ['empty separator', { username: 'mcp', separator: '' }],
+    ['two-char separator', { username: 'mcp', separator: '**' }],
+    ['alphanumeric separator', { username: 'mcp', separator: 'a' }],
+    ['digit separator', { username: 'mcp', separator: '1' }],
+    ['@ separator', { username: 'mcp', separator: '@' }],
+  ])('rejects %s', (_label, input) => {
+    expect(() => MasterUserConfigSchema.parse(input)).toThrow();
+  });
+
+  it('allows an empty allowlist while disabled', () => {
+    expect(MasterUserConfigSchema.parse({ username: 'mcp' }).enabled).toBe(false);
+  });
+
+  it('requires a non-empty allowlist when enabled', () => {
+    expect(() =>
+      MasterUserConfigSchema.parse({ username: 'mcp', enabled: true, allowed_domains: [] }),
+    ).toThrow(/allowed_domains/);
+  });
+
+  it('rejects a bad domain and max_messages outside 1..500', () => {
+    expect(() =>
+      MasterUserConfigSchema.parse({ username: 'mcp', allowed_domains: ['../x'] }),
+    ).toThrow();
+    expect(() => MasterUserConfigSchema.parse({ username: 'mcp', max_messages: 0 })).toThrow();
+    expect(() => MasterUserConfigSchema.parse({ username: 'mcp', max_messages: 501 })).toThrow();
   });
 });

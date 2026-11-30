@@ -301,3 +301,102 @@ read_only = true
     });
   });
 });
+
+describe('master_user config', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'email-mcp-master-config-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('is undefined when the section is absent', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(configPath, MINIMAL_TOML, 'utf-8');
+
+    const config = await loadConfig(configPath);
+
+    expect(config.masterUser).toBeUndefined();
+  });
+
+  it('normalizes snake_case, lower-cases domains and expands ~ in password_file', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[master_user]
+enabled = true
+username = "mcp-deliver"
+password_file = "~/.config/email-mcp/master-user.pass"
+separator = "*"
+allowed_domains = ["WGSUSA.com"]
+max_messages = 25
+
+[master_user.imap]
+host = "mail.example.com"
+port = 143
+tls = false
+starttls = true
+verify_ssl = false
+`,
+      'utf-8',
+    );
+
+    const config = await loadConfig(configPath);
+
+    expect(config.masterUser).toEqual({
+      enabled: true,
+      username: 'mcp-deliver',
+      passwordFile: path.join(os.homedir(), '.config/email-mcp/master-user.pass'),
+      separator: '*',
+      allowedDomains: ['wgsusa.com'],
+      maxMessages: 25,
+      imap: {
+        host: 'mail.example.com',
+        port: 143,
+        tls: false,
+        starttls: true,
+        verifySsl: false,
+      },
+    });
+  });
+
+  it('loads a disabled section with an empty allowlist', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[master_user]
+enabled = false
+username = "mcp-deliver"
+allowed_domains = []
+`,
+      'utf-8',
+    );
+
+    const config = await loadConfig(configPath);
+
+    expect(config.masterUser?.enabled).toBe(false);
+    expect(config.masterUser?.allowedDomains).toEqual([]);
+    expect(config.masterUser?.separator).toBe('*');
+  });
+
+  it('rejects enabled = true with an empty allowlist', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[master_user]
+enabled = true
+username = "mcp-deliver"
+allowed_domains = []
+`,
+      'utf-8',
+    );
+
+    await expect(loadConfig(configPath)).rejects.toThrow();
+  });
+});

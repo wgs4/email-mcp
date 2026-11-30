@@ -221,6 +221,10 @@ const ROOT_RE = /^\/[A-Za-z0-9._/-]*$/;
 const UNIX_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const MAILBOX_ADDR_RE = /^[a-z0-9._+-]{1,64}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
+/** Dovecot master-user account name. */
+const MASTER_USERNAME_RE = /^[A-Za-z0-9._@+-]{1,128}$/;
+/** Dovecot auth_master_user_separator: one char, never alphanumeric or `@`. */
+const MASTER_SEPARATOR_RE = /^[^A-Za-z0-9@]$/;
 
 export const MaildirConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -267,9 +271,40 @@ export const MaildirConfigSchema = z.object({
   concurrency: z.number().int().min(1).max(8).default(3),
 });
 
+// ---------------------------------------------------------------------------
+// Master user — `[master_user]` in config.toml (deliver_copy_to_mailbox)
+// ---------------------------------------------------------------------------
+// Optional and OFF by default. Dovecot master-user login lets one credential
+// act as any mailbox on the server, so the allowlist is required when enabled.
+// The password itself is deliberately NOT part of this config or AppConfig: it
+// is resolved at call time by resolveMasterPassword().
+
+export const MasterUserConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    username: z
+      .string()
+      .regex(MASTER_USERNAME_RE, 'master_user.username must match [A-Za-z0-9._@+-]{1,128}'),
+    password_file: z.string().min(1).optional(),
+    separator: z
+      .string()
+      .regex(MASTER_SEPARATOR_RE, 'master_user.separator must be one non-alphanumeric character')
+      .default('*'),
+    /** Exact domains only — a subdomain is not covered by its parent. */
+    allowed_domains: z.array(z.string().toLowerCase().regex(DOMAIN_RE)).default([]),
+    max_messages: z.number().int().min(1).max(500).default(50),
+    /** Optional master-login server; when absent the source account's IMAP is used. */
+    imap: ImapConfigSchema.optional(),
+  })
+  .refine((c) => !c.enabled || c.allowed_domains.length > 0, {
+    message: 'master_user.allowed_domains must be non-empty when master_user.enabled = true',
+    path: ['allowed_domains'],
+  });
+
 export const AppConfigFileSchema = z.object({
   database: DatabaseConfigSchema.optional(),
   maildir: MaildirConfigSchema.optional(),
+  master_user: MasterUserConfigSchema.optional(),
   settings: SettingsSchema.default({
     rate_limit: 10,
     read_only: false,
@@ -307,3 +342,4 @@ export type RawAppConfig = z.infer<typeof AppConfigFileSchema>;
 export type RawSearchPreset = z.infer<typeof SearchPresetSchema>;
 export type RawDatabaseConfig = z.infer<typeof DatabaseConfigSchema>;
 export type RawMaildirConfig = z.infer<typeof MaildirConfigSchema>;
+export type RawMasterUserConfig = z.infer<typeof MasterUserConfigSchema>;
