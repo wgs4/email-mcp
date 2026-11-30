@@ -1,0 +1,5 @@
+# Test-only passwd-file. All accounts and passwords are fake.
+# format: user:password:uid:gid:gecos:home:shell:extra
+alice@test.local:{PLAIN}alice-fake-pass:1000:1000::/var/vmail/test.local/alice::
+bob@test.local:{PLAIN}bob-fake-pass:1000:1000::/var/vmail/test.local/bob::
+carol@other.example:{PLAIN}carol-fake-pass:1000:1000::/var/vmail/other.example/carol::
