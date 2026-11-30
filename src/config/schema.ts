@@ -4,6 +4,8 @@
 
 import { z } from 'zod';
 
+import isPrivateOrLoopbackHost from '../utils/host.js';
+
 export const ImapConfigSchema = z.object({
   host: z.string().min(1, 'IMAP host is required'),
   port: z.number().int().min(1).max(65535).default(993),
@@ -222,7 +224,7 @@ const UNIX_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const DOMAIN_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const MAILBOX_ADDR_RE = /^[a-z0-9._+-]{1,64}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 /** Dovecot master-user account name. */
-const MASTER_USERNAME_RE = /^[A-Za-z0-9._@+-]{1,128}$/;
+const MASTER_USERNAME_RE = /^[A-Za-z0-9._@+][A-Za-z0-9._@+-]{0,127}$/;
 /** Dovecot auth_master_user_separator: one char, never alphanumeric or `@`. */
 const MASTER_SEPARATOR_RE = /^[^A-Za-z0-9@]$/;
 
@@ -319,41 +321,98 @@ export const DoveadmConfigSchema = z.object({
   source_users: z.record(z.string().min(1), z.string().min(1)).default({}),
 });
 
-export const MasterUserConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  username: z
-    .string()
-    .regex(MASTER_USERNAME_RE, 'master_user.username must match [A-Za-z0-9._@+-]{1,128}'),
-  password_file: z.string().min(1).optional(),
-  separator: z
-    .string()
-    .regex(MASTER_SEPARATOR_RE, 'master_user.separator must be one non-alphanumeric character')
-    .default('*'),
-  /** Optional master-login server; when absent the source account's IMAP is used. */
-  imap: ImapConfigSchema.optional(),
-});
+export const MasterUserConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    username: z
+      .string()
+      .regex(MASTER_USERNAME_RE, 'master_user.username must match [A-Za-z0-9._@+-]{1,128}')
+      .optional(),
+    password_file: z.string().min(1).optional(),
+    separator: z
+      .string()
+      .regex(MASTER_SEPARATOR_RE, 'master_user.separator must be one non-alphanumeric character')
+      .default('*'),
+    /**
+     * Test-only escape hatch for the optional master-user method. A plaintext
+     * login carries a server-wide credential, so it is refused unless this is
+     * true AND the server host is loopback/private.
+     */
+    allow_insecure_auth: z.boolean().default(false),
+    /** Optional master-login server; when absent the source account's IMAP is used. */
+    imap: ImapConfigSchema.optional(),
+  })
+  .superRefine((c, ctx) => {
+    if (c.enabled && c.username === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['username'],
+        message: 'master_user.username is required when master_user.enabled = true',
+      });
+    }
+    if (c.enabled && c.imap && !c.imap.tls && !c.imap.starttls && !c.allow_insecure_auth) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['imap'],
+        message:
+          'master_insecure_transport: master_user.imap needs tls=true or starttls=true; ' +
+          'plaintext master login requires allow_insecure_auth=true on a loopback/private host',
+      });
+    }
+    if (
+      c.enabled &&
+      c.imap &&
+      !c.imap.tls &&
+      !c.imap.starttls &&
+      c.allow_insecure_auth &&
+      !isPrivateOrLoopbackHost(c.imap.host)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['imap'],
+        message:
+          'master_insecure_transport: plaintext master login is only allowed for a ' +
+          'loopback/private host',
+      });
+    }
+  });
 
 export const MailboxDeliveryConfigSchema = z
   .object({
     /** Exact domains only — a subdomain is not covered by its parent. */
-    allowed_domains: z
-      .array(z.string().toLowerCase().regex(DOMAIN_RE))
-      .min(1, 'mailbox_delivery.allowed_domains must be non-empty'),
+    allowed_domains: z.array(z.string().toLowerCase().regex(DOMAIN_RE)).default([]),
     max_messages: z.number().int().min(1).max(500).default(50),
     default_method: z.enum(['doveadm', 'imap_master']).default('doveadm'),
     doveadm: DoveadmConfigSchema.optional(),
     master_user: MasterUserConfigSchema.optional(),
   })
-  .refine(
-    (c) =>
+  .superRefine((c, ctx) => {
+    // A fully disabled section is a valid kill switch: it simply does not
+    // register the tool. The allowlist and default_method are required only
+    // when at least one method is live.
+    const anyEnabled = c.doveadm?.enabled === true || c.master_user?.enabled === true;
+    if (!anyEnabled) {
+      return;
+    }
+    if (c.allowed_domains.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['allowed_domains'],
+        message: 'mailbox_delivery.allowed_domains must be non-empty when a method is enabled',
+      });
+    }
+    const defaultEnabled =
       c.default_method === 'doveadm'
         ? c.doveadm?.enabled === true
-        : c.master_user?.enabled === true,
-    {
-      message: 'mailbox_delivery.default_method must name an enabled method',
-      path: ['default_method'],
-    },
-  );
+        : c.master_user?.enabled === true;
+    if (!defaultEnabled) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['default_method'],
+        message: 'mailbox_delivery.default_method must name an enabled method',
+      });
+    }
+  });
 
 export const AppConfigFileSchema = z.object({
   database: DatabaseConfigSchema.optional(),

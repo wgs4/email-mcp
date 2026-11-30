@@ -37,7 +37,7 @@ import {
   shQuote,
 } from '../services/maildir/remote.js';
 import type { DoveadmConfig } from '../types/index.js';
-import type { FetchedSource } from './cross-account-mover.js';
+import type { FetchedSource, FetchedSourceMeta } from './cross-account-mover.js';
 import { ERROR_KIND, MoveError, WARNING_KIND } from './error-kinds.js';
 import type { DeliverItemResult } from './mailbox-delivery.js';
 
@@ -98,6 +98,16 @@ export function buildDoveadmCommand(
     );
   }
   assertDoveadmPath(doveadmPath);
+  // Only `-u` is a legitimate option in any shape this module builds. A
+  // mailbox/user value starting with "-" must never reach doveadm as an option.
+  args.forEach((arg) => {
+    if (arg.startsWith('-') && arg !== '-u' && arg !== '--') {
+      throw new MaildirRemoteError(
+        `Refusing to pass the option-like argument "${arg}" to doveadm.`,
+        'unsafe_argument',
+      );
+    }
+  });
   // The only message IDs this builder may send are the ones the IMAP fetch
   // produced; enforce the RFC 5322 angle-bracket shape at the command boundary.
   args.forEach((arg, index) => {
@@ -294,22 +304,44 @@ export class SshDoveadmRunner implements DoveadmRunner {
   }
 }
 
-function toMoveError(err: unknown, context: string): MoveError {
+/** Redact a configured identity-file path from any ssh/doveadm diagnostic. */
+function redactIdentity(text: string, identityFile: string | undefined): string {
+  if (!identityFile) {
+    return text;
+  }
+  return text.split(identityFile).join('[identity-file]');
+}
+
+function toMoveError(err: unknown, context: string, config: DoveadmConfig): MoveError {
   if (err instanceof MoveError) {
     return err;
   }
   if (err instanceof MaildirRemoteError) {
+    const message = redactIdentity(err.message, config.identityFile);
     if (err.kind === 'sudo_denied') {
-      return new MoveError(ERROR_KIND.SUDO_DENIED, err.message);
+      return new MoveError(ERROR_KIND.SUDO_DENIED, message);
     }
     if (err.kind === 'ssh_failed') {
-      return new MoveError(ERROR_KIND.SSH_FAILED, err.message);
+      return new MoveError(ERROR_KIND.SSH_FAILED, message);
     }
-    return new MoveError(ERROR_KIND.CONNECTION_ERROR, err.message);
+    return new MoveError(ERROR_KIND.CONNECTION_ERROR, message);
   }
   return new MoveError(
     ERROR_KIND.CONNECTION_ERROR,
-    `${context} failed: ${err instanceof Error ? err.message : String(err)}`,
+    `${context} failed: ${redactIdentity(
+      err instanceof Error ? err.message : String(err),
+      config.identityFile,
+    )}`,
+  );
+}
+
+const SUDO_DENIAL_RE =
+  /a password is required|is not allowed to execute|not in the sudoers|a terminal is required/i;
+
+/** A real sudo refusal, not a harmless warning (e.g. "unable to resolve host"). */
+function isSudoDenial(result: RemoteRunResult): boolean {
+  return (
+    result.exitCode !== 0 && /^\s*sudo: /m.test(result.stderr) && SUDO_DENIAL_RE.test(result.stderr)
   );
 }
 
@@ -318,11 +350,13 @@ export function assertDoveadmTransport(
   result: RemoteRunResult,
   context: string,
   doveadmPath: string,
+  identityFile?: string,
 ): void {
-  if (/^\s*sudo: /m.test(result.stderr)) {
+  const stderr = redactIdentity(result.stderr, identityFile);
+  if (isSudoDenial(result)) {
     throw new MoveError(
       ERROR_KIND.SUDO_DENIED,
-      `${context}: the mail server refused sudo (${firstLine(result.stderr)}). ` +
+      `${context}: the mail server refused sudo (${firstLine(stderr)}). ` +
         `Add this sudoers rule: itdept ALL=(root) NOPASSWD: ${doveadmPath}`,
     );
   }
@@ -341,7 +375,7 @@ export function assertDoveadmTransport(
   if (result.exitCode === 255) {
     throw new MoveError(
       ERROR_KIND.SSH_FAILED,
-      `SSH to the mail server failed: ${firstLine(result.stderr) || 'exit 255'}`,
+      `SSH to the mail server failed: ${firstLine(stderr) || 'exit 255'}`,
     );
   }
 }
@@ -367,15 +401,50 @@ async function runDoveadm(
       maxBytes: DOVEADM_MAX_OUTPUT_BYTES,
     });
   } catch (err) {
-    throw toMoveError(err, `doveadm ${subcommand}`);
+    throw toMoveError(err, `doveadm ${subcommand}`, config);
   }
-  assertDoveadmTransport(result, `doveadm ${subcommand}`, config.doveadmPath);
+  assertDoveadmTransport(result, `doveadm ${subcommand}`, config.doveadmPath, config.identityFile);
   return result;
+}
+
+/**
+ * In-process mutex keyed by (destination address, destination mailbox). Two
+ * concurrent `deliver()` calls must not both miss dedup and copy, then race to
+ * flag the same UID. The map is process-wide on purpose: separate deliverer
+ * instances can share a destination.
+ */
+const destinationLocks = new Map<string, Promise<void>>();
+
+export function destinationLockKey(destAddress: string, destMailbox: string): string {
+  return `${destAddress.trim().toLowerCase()}\u0000${destMailbox}`;
+}
+
+export async function withDestinationLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = destinationLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(async () => gate);
+  destinationLocks.set(key, tail);
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+    tail
+      .finally(() => {
+        if (destinationLocks.get(key) === tail) {
+          destinationLocks.delete(key);
+        }
+      })
+      .catch(() => undefined);
+  }
 }
 
 export interface DoveadmItem {
   uid: number;
-  src: FetchedSource | null;
+  src: FetchedSource | FetchedSourceMeta | null;
   error: MoveError | null;
 }
 
@@ -390,9 +459,14 @@ export interface DoveadmDeliveryParams {
   confirm: boolean;
   timeoutMs: number;
   items: DoveadmItem[];
-  /** Called as each item finishes, so a later call-level failure cannot lose
-   *  the audit lines for copies that already landed. */
+  /** Called once per item as it reaches its audit point. */
   onResult?: (result: DeliverItemResult) => Promise<void>;
+}
+
+export interface DoveadmBatchOutcome {
+  results: DeliverItemResult[];
+  /** Call-level failure that stopped the batch, if any. */
+  error: MoveError | null;
 }
 
 function itemResult(
@@ -423,6 +497,14 @@ function itemFailed(item: DoveadmItem, kind: string, message: string): DeliverIt
   return itemResult(item, 'failed', null, [], kind, message);
 }
 
+function notAttempted(item: DoveadmItem): DeliverItemResult {
+  return itemFailed(
+    item,
+    ERROR_KIND.NOT_ATTEMPTED,
+    'not attempted: an earlier transport failure aborted the batch',
+  );
+}
+
 function destUserMissing(destAddress: string): MoveError {
   return new MoveError(
     ERROR_KIND.DEST_USER_NOT_FOUND,
@@ -431,7 +513,11 @@ function destUserMissing(destAddress: string): MoveError {
 }
 
 function searchArgs(destAddress: string, destMailbox: string, messageId: string): string[] {
-  return ['-u', destAddress, 'mailbox', destMailbox, 'header', 'Message-ID', messageId];
+  return ['-u', destAddress, '--', 'mailbox', destMailbox, 'header', 'Message-ID', messageId];
+}
+
+function fetchMessageIdArgs(user: string, mailbox: string, uid: number): string[] {
+  return ['-u', user, '--', 'hdr.message-id', 'mailbox', mailbox, 'uid', String(uid)];
 }
 
 /** The destination mailbox must exist before anything is copied. */
@@ -440,18 +526,68 @@ async function checkDestMailbox(params: DoveadmDeliveryParams): Promise<void> {
     params.runner,
     params.config,
     'mailbox',
-    ['status', '-u', params.destAddress, 'messages', params.destMailbox],
+    ['status', '-u', params.destAddress, '--', 'messages', params.destMailbox],
     params.timeoutMs,
   );
   if (isUnknownDoveadmUser(result)) {
     throw destUserMissing(params.destAddress);
   }
   if (result.exitCode !== 0) {
+    const stderr = redactIdentity(result.stderr, params.config.identityFile);
     throw new MoveError(
       ERROR_KIND.DEST_MAILBOX_NOT_FOUND,
-      `destination mailbox "${params.destMailbox}" is not accessible: ${firstLine(result.stderr) || `exit ${String(result.exitCode)}`}`,
+      `destination mailbox "${params.destMailbox}" is not accessible: ${firstLine(stderr) || `exit ${String(result.exitCode)}`}`,
     );
   }
+}
+
+/**
+ * F5: HEADER search is a case-insensitive substring match, so every candidate
+ * UID is fetched and its Message-ID compared exactly. Only exact matches count.
+ */
+async function exactDestinationUids(
+  params: DoveadmDeliveryParams,
+  messageId: string,
+): Promise<number[]> {
+  const search = await runDoveadm(
+    params.runner,
+    params.config,
+    'search',
+    searchArgs(params.destAddress, params.destMailbox, messageId),
+    params.timeoutMs,
+  );
+  if (isUnknownDoveadmUser(search)) {
+    throw destUserMissing(params.destAddress);
+  }
+  if (search.exitCode !== 0) {
+    const stderr = redactIdentity(search.stderr, params.config.identityFile);
+    throw new MoveError(
+      ERROR_KIND.DOVEADM_FAILED,
+      `doveadm search in "${params.destMailbox}" failed: ${firstLine(stderr) || `exit ${String(search.exitCode)}`}`,
+    );
+  }
+
+  const candidates = parseDoveadmUids(search.stdout);
+  return candidates.reduce<Promise<number[]>>(async (accP, uid) => {
+    const acc = await accP;
+    const fetched = await runDoveadm(
+      params.runner,
+      params.config,
+      'fetch',
+      fetchMessageIdArgs(params.destAddress, params.destMailbox, uid),
+      params.timeoutMs,
+    );
+    if (isUnknownDoveadmUser(fetched)) {
+      throw destUserMissing(params.destAddress);
+    }
+    if (fetched.exitCode !== 0) {
+      return acc;
+    }
+    if (extractDoveadmMessageId(fetched.stdout) === messageId) {
+      acc.push(uid);
+    }
+    return acc;
+  }, Promise.resolve([]));
 }
 
 async function deliverOneDoveadm(
@@ -460,200 +596,235 @@ async function deliverOneDoveadm(
 ): Promise<DeliverItemResult> {
   const { uid, src, error } = item;
   if (!src) {
-    return itemFailed(
+    const failed = itemFailed(
       item,
       error?.kind ?? ERROR_KIND.SOURCE_NOT_FOUND,
       error?.message ?? 'source message could not be fetched',
     );
+    await params.onResult?.(failed);
+    return failed;
+  }
+  if (error) {
+    const failed = itemFailed(item, error.kind, error.message);
+    await params.onResult?.(failed);
+    return failed;
   }
   if (!isUsableMessageId(src.messageId)) {
-    return itemFailed(
+    const failed = itemFailed(
       item,
       ERROR_KIND.NO_MESSAGE_ID,
       `uid ${uid} has no usable Message-ID; doveadm cannot dedup or find the copy`,
     );
+    await params.onResult?.(failed);
+    return failed;
   }
   const { messageId } = src;
 
-  // 1. Source check: the source account must be on THIS server's doveadm and
-  // the fetched Message-ID must be the same one IMAP returned.
+  // 1. Source check. The query is bound to BOTH the UID and the verified
+  // Message-ID, so a reused UID cannot select replacement mail.
+  const checkArgs = [
+    ...fetchMessageIdArgs(params.sourceUser, params.sourceMailbox, uid),
+    'header',
+    'Message-ID',
+    messageId,
+  ];
   const check = await runDoveadm(
     params.runner,
     params.config,
     'fetch',
-    [
-      '-u',
-      params.sourceUser,
-      'hdr.message-id',
-      'mailbox',
-      params.sourceMailbox,
-      'uid',
-      String(uid),
-    ],
+    checkArgs,
     params.timeoutMs,
   );
   if (isUnknownDoveadmUser(check) || check.exitCode !== 0) {
-    return itemFailed(
+    const stderr = redactIdentity(check.stderr, params.config.identityFile);
+    const failed = itemFailed(
       item,
       ERROR_KIND.SOURCE_MISMATCH,
-      `doveadm fetch for uid ${uid} failed: ${firstLine(check.stderr) || `exit ${String(check.exitCode)}`}`,
+      `doveadm fetch for uid ${uid} failed: ${firstLine(stderr) || `exit ${String(check.exitCode)}`}`,
     );
+    await params.onResult?.(failed);
+    return failed;
   }
   const remoteMessageId = extractDoveadmMessageId(check.stdout);
   if (remoteMessageId !== messageId) {
-    return itemFailed(
+    const failed = itemFailed(
       item,
       ERROR_KIND.SOURCE_MISMATCH,
       `doveadm returned Message-ID ${remoteMessageId ?? '(none)'} but IMAP returned ${messageId}; ` +
         'check mailbox_delivery.doveadm.source_users for this account',
     );
+    await params.onResult?.(failed);
+    return failed;
   }
 
-  // 2. Dedup by Message-ID in the destination mailbox.
-  const preSearch = await runDoveadm(
-    params.runner,
-    params.config,
-    'search',
-    searchArgs(params.destAddress, params.destMailbox, messageId),
-    params.timeoutMs,
-  );
-  if (isUnknownDoveadmUser(preSearch)) {
-    throw destUserMissing(params.destAddress);
-  }
-  if (preSearch.exitCode !== 0) {
-    return itemFailed(
-      item,
-      ERROR_KIND.DOVEADM_FAILED,
-      `doveadm search in "${params.destMailbox}" failed: ${firstLine(preSearch.stderr) || `exit ${String(preSearch.exitCode)}`}`,
-    );
-  }
-  const existing = parseDoveadmUids(preSearch.stdout);
-  if (existing.length > 0) {
-    return itemResult(
-      item,
-      params.confirm ? 'duplicate_skipped' : 'already_present',
-      existing[0],
-      [],
-    );
-  }
-  if (!params.confirm) {
-    return itemResult(item, 'would_copy', null, []);
-  }
+  // F4: serialize dedup -> copy -> discovery -> flags per destination.
+  return withDestinationLock(
+    destinationLockKey(params.destAddress, params.destMailbox),
+    async () => {
+      // 2. Exact dedup.
+      const existing = await exactDestinationUids(params, messageId);
+      if (existing.length > 0) {
+        const duplicate = itemResult(
+          item,
+          params.confirm ? 'duplicate_skipped' : 'already_present',
+          existing[0],
+          [],
+        );
+        await params.onResult?.(duplicate);
+        return duplicate;
+      }
+      if (!params.confirm) {
+        const dry = itemResult(item, 'would_copy', null, []);
+        await params.onResult?.(dry);
+        return dry;
+      }
 
-  // 3. Server-side copy: Dovecot keeps raw bytes, flags and INTERNALDATE.
-  const copy = await runDoveadm(
-    params.runner,
-    params.config,
-    'copy',
-    [
-      '-u',
-      params.destAddress,
-      params.destMailbox,
-      'user',
-      params.sourceUser,
-      'mailbox',
-      params.sourceMailbox,
-      'uid',
-      String(uid),
-    ],
-    params.timeoutMs,
-  );
-  if (isUnknownDoveadmUser(copy)) {
-    throw destUserMissing(params.destAddress);
-  }
-  if (copy.exitCode !== 0) {
-    return itemFailed(
-      item,
-      ERROR_KIND.APPEND_FAILED,
-      `doveadm copy failed: ${firstLine(copy.stderr) || `exit ${String(copy.exitCode)}`}`,
-    );
-  }
-
-  // 4. Find the new UID: same search, take the highest.
-  const warnings: DeliverItemResult['warnings'] = [];
-  let destUid: number | null = null;
-  const postSearch = await runDoveadm(
-    params.runner,
-    params.config,
-    'search',
-    searchArgs(params.destAddress, params.destMailbox, messageId),
-    params.timeoutMs,
-  );
-  if (isUnknownDoveadmUser(postSearch)) {
-    throw destUserMissing(params.destAddress);
-  }
-  if (postSearch.exitCode === 0) {
-    const found = parseDoveadmUids(postSearch.stdout);
-    if (found.length > 0) {
-      destUid = Math.max(...found);
-    }
-  }
-  if (destUid === null) {
-    warnings.push({
-      kind: WARNING_KIND.DEST_UID_UNKNOWN,
-      message: 'copy succeeded but the new UID was not found by the Message-ID search',
-    });
-  }
-
-  // 5. Unread: always drop \Seen when markUnread. \Deleted is never carried,
-  // even with markUnread=false (a delivered message must not look deleted).
-  const flagsToRemove: string[] = [];
-  if (params.markUnread) {
-    flagsToRemove.push('\\Seen');
-  }
-  if (src.flags.some((flag) => flag.toLowerCase() === '\\deleted')) {
-    flagsToRemove.push('\\Deleted');
-  }
-  if (destUid !== null) {
-    await flagsToRemove.reduce<Promise<void>>(async (accP, flag) => {
-      await accP;
-      const flagResult = await runDoveadm(
+      // 3. Copy bound to the verified Message-ID.
+      const copy = await runDoveadm(
         params.runner,
         params.config,
-        'flags',
+        'copy',
         [
-          'remove',
           '-u',
           params.destAddress,
-          flag,
-          'mailbox',
+          '--',
           params.destMailbox,
+          'user',
+          params.sourceUser,
+          'mailbox',
+          params.sourceMailbox,
           'uid',
-          String(destUid),
+          String(uid),
+          'header',
+          'Message-ID',
+          messageId,
         ],
         params.timeoutMs,
       );
-      if (isUnknownDoveadmUser(flagResult)) {
+      if (isUnknownDoveadmUser(copy)) {
         throw destUserMissing(params.destAddress);
       }
-      if (flagResult.exitCode !== 0) {
-        warnings.push({
-          kind: WARNING_KIND.FLAG_NOT_SET,
-          message: `doveadm flags remove ${flag} failed: ${firstLine(flagResult.stderr) || `exit ${String(flagResult.exitCode)}`}`,
+      if (copy.exitCode !== 0) {
+        const stderr = redactIdentity(copy.stderr, params.config.identityFile);
+        const failed = itemFailed(
+          item,
+          ERROR_KIND.APPEND_FAILED,
+          `doveadm copy failed: ${firstLine(stderr) || `exit ${String(copy.exitCode)}`}`,
+        );
+        await params.onResult?.(failed);
+        return failed;
+      }
+
+      // 4. The copy landed. Audit it now, before discovery/flags can fail.
+      const provisional = itemResult(item, 'copied', null, []);
+      await params.onResult?.(provisional);
+
+      // 5. Discover the new UID as the exact set difference.
+      let destUid: number | null = null;
+      try {
+        const after = await exactDestinationUids(params, messageId);
+        const added = after.filter((candidate) => !existing.includes(candidate));
+        if (added.length === 1) {
+          [destUid] = added;
+          provisional.dest_uid = destUid;
+        } else {
+          provisional.warnings.push({
+            kind: WARNING_KIND.DEST_UID_AMBIGUOUS,
+            message:
+              `post-copy search found ${String(added.length)} new exact matches; ` +
+              'refusing to change flags on an ambiguous UID',
+          });
+        }
+      } catch (err) {
+        const mapped =
+          err instanceof MoveError ? err : toMoveError(err, 'doveadm search', params.config);
+        provisional.warnings.push({
+          kind: WARNING_KIND.DEST_UID_UNKNOWN,
+          message: `copy succeeded but the new UID could not be determined: ${mapped.message}`,
         });
       }
-    }, Promise.resolve());
-  }
 
-  return itemResult(item, 'copied', destUid, warnings);
+      // 6. Unread flags only when the UID is unambiguous.
+      if (destUid !== null) {
+        const flagsToRemove: string[] = [];
+        if (params.markUnread) {
+          flagsToRemove.push('\\Seen');
+        }
+        if (src.flags.some((flag) => flag.toLowerCase() === '\\deleted')) {
+          flagsToRemove.push('\\Deleted');
+        }
+        await flagsToRemove.reduce<Promise<void>>(async (accP, flag) => {
+          await accP;
+          try {
+            const flagResult = await runDoveadm(
+              params.runner,
+              params.config,
+              'flags',
+              [
+                'remove',
+                '-u',
+                params.destAddress,
+                '--',
+                flag,
+                'mailbox',
+                params.destMailbox,
+                'uid',
+                String(destUid),
+              ],
+              params.timeoutMs,
+            );
+            if (flagResult.exitCode !== 0) {
+              const stderr = redactIdentity(flagResult.stderr, params.config.identityFile);
+              provisional.warnings.push({
+                kind: WARNING_KIND.UNREAD_FLAG_FAILED,
+                message: `doveadm flags remove ${flag} failed: ${firstLine(stderr) || `exit ${String(flagResult.exitCode)}`}`,
+              });
+            }
+          } catch (err) {
+            const mapped =
+              err instanceof MoveError ? err : toMoveError(err, 'doveadm flags', params.config);
+            provisional.warnings.push({
+              kind: WARNING_KIND.UNREAD_FLAG_FAILED,
+              message: `doveadm flags remove ${flag} failed: ${mapped.message}`,
+            });
+          }
+        }, Promise.resolve());
+      }
+
+      return provisional;
+    },
+  );
 }
 
 /**
  * Destination preflight + the sequential per-message doveadm loop.
- * Call-level failures (sudo/ssh/missing mailbox/unknown user) throw MoveError;
- * per-message failures are returned as failed results.
+ * Call-level failures before a copy are returned as `error` plus the results
+ * gathered so far; every remaining item is `not_attempted`. Once a copy has
+ * landed, later failures are item warnings and the item stays `copied`.
  */
 export async function deliverWithDoveadm(
   params: DoveadmDeliveryParams,
-): Promise<DeliverItemResult[]> {
+): Promise<DoveadmBatchOutcome> {
   await checkDestMailbox(params);
-  return params.items.reduce<Promise<DeliverItemResult[]>>(async (accP, item) => {
+  let callError: MoveError | null = null;
+  const results = await params.items.reduce<Promise<DeliverItemResult[]>>(async (accP, item) => {
     const acc = await accP;
-    const result = await deliverOneDoveadm(params, item);
-    if (params.onResult) {
-      await params.onResult(result);
+    if (callError) {
+      const failed = notAttempted(item);
+      await params.onResult?.(failed);
+      acc.push(failed);
+      return acc;
     }
-    acc.push(result);
+    try {
+      acc.push(await deliverOneDoveadm(params, item));
+    } catch (err) {
+      callError =
+        err instanceof MoveError ? err : toMoveError(err, 'doveadm delivery', params.config);
+      const failed = notAttempted(item);
+      await params.onResult?.(failed);
+      acc.push(failed);
+    }
     return acc;
   }, Promise.resolve<DeliverItemResult[]>([]));
+  return { results, error: callError };
 }

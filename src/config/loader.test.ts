@@ -379,6 +379,7 @@ verify_ssl = false
         username: 'mcp-deliver',
         passwordFile: path.join(os.homedir(), '.config/email-mcp/master-user.pass'),
         separator: '*',
+        allowInsecureAuth: false,
         imap: {
           host: 'mail.example.com',
           port: 143,
@@ -415,6 +416,62 @@ username = "mcp-deliver"
     expect(config.mailboxDelivery?.doveadm?.enabled).toBe(false);
     expect(config.mailboxDelivery?.masterUser?.enabled).toBe(true);
     expect(config.mailboxDelivery?.masterUser?.separator).toBe('*');
+  });
+
+  it('parses a fully disabled section and stores it for the registration gate', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[mailbox_delivery]
+allowed_domains = ["example.com"]
+default_method = "doveadm"
+
+[mailbox_delivery.doveadm]
+enabled = false
+
+[mailbox_delivery.master_user]
+enabled = false
+`,
+      'utf-8',
+    );
+
+    const config = await loadConfig(configPath);
+
+    expect(config.mailboxDelivery?.doveadm?.enabled).toBe(false);
+    expect(config.mailboxDelivery?.masterUser?.enabled).toBe(false);
+    expect(config.mailboxDelivery?.masterUser?.username).toBeUndefined();
+    expect(config.mailboxDelivery?.defaultMethod).toBe('doveadm');
+  });
+
+  it('loads the plaintext test opt-in for a private master host', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[mailbox_delivery]
+allowed_domains = ["example.com"]
+default_method = "imap_master"
+
+[mailbox_delivery.master_user]
+enabled = true
+username = "mcp-deliver"
+allow_insecure_auth = true
+
+[mailbox_delivery.master_user.imap]
+host = "192.168.1.196"
+port = 143
+tls = false
+starttls = false
+verify_ssl = false
+`,
+      'utf-8',
+    );
+
+    const config = await loadConfig(configPath);
+
+    expect(config.mailboxDelivery?.masterUser?.allowInsecureAuth).toBe(true);
+    expect(config.mailboxDelivery?.masterUser?.imap?.starttls).toBe(false);
   });
 
   it('rejects an empty allowlist', async () => {

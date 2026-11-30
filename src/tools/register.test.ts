@@ -193,7 +193,12 @@ describe('registerAllTools', () => {
         allowedDomains: ['example.com'],
         maxMessages: 50,
         defaultMethod: 'imap_master',
-        masterUser: { enabled: true, username: 'mcpmaster', separator: '*' },
+        masterUser: {
+          enabled: true,
+          username: 'mcpmaster',
+          separator: '*',
+          allowInsecureAuth: true,
+        },
       }),
     );
     expect(registerDeliverCopyTool).toHaveBeenCalledTimes(2);

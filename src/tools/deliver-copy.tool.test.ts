@@ -73,6 +73,7 @@ function createConfig(enabled = true): AppConfig {
         enabled,
         username: 'mcpmaster',
         separator: '*',
+        allowInsecureAuth: true,
       },
     },
   };

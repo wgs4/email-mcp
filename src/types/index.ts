@@ -231,12 +231,14 @@ export interface DoveadmConfig {
 /** Camel-cased `[mailbox_delivery.master_user]` section. */
 export interface MasterUserConfig {
   enabled: boolean;
-  /** Dovecot master user account name. */
-  username: string;
+  /** Dovecot master user account name. Required only when enabled. */
+  username?: string;
   /** Path to the password file, with `~` expanded by the loader. */
   passwordFile?: string;
   /** Dovecot `auth_master_user_separator`. */
   separator: string;
+  /** Test-only opt-in for a plaintext login on a loopback/private host. */
+  allowInsecureAuth?: boolean;
   /** Optional master-login IMAP server; absent = the source account's imap. */
   imap?: ImapConfig;
 }

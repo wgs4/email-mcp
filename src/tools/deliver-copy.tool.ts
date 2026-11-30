@@ -84,14 +84,15 @@ export default function registerDeliverCopyTool(
 
   server.tool(
     'deliver_copy_to_mailbox',
-    "Copy one or more emails into ANOTHER user's mailbox on the same Dovecot server " +
-      'using a master-user login (no target-user password needed). The copy keeps the raw ' +
-      'RFC822 bytes, the original sender/date/Message-ID/attachments and the INTERNALDATE, ' +
-      'so it looks natively delivered, not forwarded. It arrives UNREAD by default. ' +
-      'destAddress must be on mailbox_delivery.allowed_domains. Default is a DRY RUN: it proves ' +
-      'the login and reports what would be copied, writing nothing. Call again with ' +
-      'confirm=true to write. Message-ID duplicates are skipped. The source is never ' +
-      'modified or deleted. Exactly one of emailIds or search is required.',
+    "Copy one or more emails into ANOTHER user's mailbox on the same Dovecot server. " +
+      'The default method is doveadm over SSH; the optional imap_master method uses a ' +
+      'master-user login. No target-user password is needed. The copy keeps the original ' +
+      'sender/date/Message-ID/attachments and the INTERNALDATE, so it looks natively delivered, ' +
+      'not forwarded. It arrives UNREAD by default. destAddress must be on ' +
+      'mailbox_delivery.allowed_domains. Default is a DRY RUN: it proves the selected transport ' +
+      'and reports what would be copied, writing nothing. Call again with confirm=true to write. ' +
+      'Message-ID duplicates are skipped exactly. The source is never modified or deleted. ' +
+      'Exactly one of emailIds or search is required.',
     {
       sourceAccount: z.string().describe('Source account name (from list_accounts)'),
       sourceMailbox: z

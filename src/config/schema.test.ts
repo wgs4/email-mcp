@@ -297,6 +297,17 @@ describe('MailboxDeliveryConfigSchema', () => {
     ).toThrow(/allowed_domains/);
   });
 
+  it('parses when every method is disabled (kill switch), even without an allowlist', () => {
+    const c = MailboxDeliveryConfigSchema.parse({
+      default_method: 'doveadm',
+      doveadm: { enabled: false },
+      master_user: { enabled: false },
+    });
+    expect(c.doveadm?.enabled).toBe(false);
+    expect(c.master_user?.enabled).toBe(false);
+    expect(c.allowed_domains).toEqual([]);
+  });
+
   it('requires default_method to name an enabled method', () => {
     expect(() =>
       MailboxDeliveryConfigSchema.parse({
@@ -346,12 +357,53 @@ describe('MasterUserConfigSchema (nested)', () => {
     const c = MasterUserConfigSchema.parse({ username: 'mcp-deliver' });
     expect(c.enabled).toBe(false);
     expect(c.separator).toBe('*');
+    expect(c.allow_insecure_auth).toBe(false);
+  });
+
+  it('does not require username while disabled', () => {
+    expect(MasterUserConfigSchema.parse({ enabled: false }).enabled).toBe(false);
+  });
+
+  it('requires username when enabled', () => {
+    expect(() => MasterUserConfigSchema.parse({ enabled: true })).toThrow(/username/);
+  });
+
+  it.each([
+    ['plaintext with no opt-in', { tls: false, starttls: false }, false, 'public.example.com'],
+    [
+      'plaintext public host with opt-in',
+      { tls: false, starttls: false },
+      true,
+      'mail.example.com',
+    ],
+  ])('rejects %s', (_label, imap, allow, host) => {
+    expect(() =>
+      MasterUserConfigSchema.parse({
+        enabled: true,
+        username: 'mcp',
+        allow_insecure_auth: allow,
+        imap: { host, port: 143, ...imap },
+      }),
+    ).toThrow(/master_insecure_transport/);
+  });
+
+  it('allows plaintext only with the opt-in on a private/loopback host', () => {
+    for (const host of ['127.0.0.1', 'localhost', '192.168.1.196', '10.0.0.5']) {
+      const c = MasterUserConfigSchema.parse({
+        enabled: true,
+        username: 'mcp',
+        allow_insecure_auth: true,
+        imap: { host, port: 143, tls: false, starttls: false },
+      });
+      expect(c.imap?.host).toBe(host);
+    }
   });
 
   it.each([
     ['empty username', { username: '' }],
     ['username with a space', { username: 'mcp deliver' }],
     ['username with a slash', { username: 'mcp/deliver' }],
+    ['username starting with -', { username: '-mcp' }],
   ])('rejects %s', (_label, input) => {
     expect(() => MasterUserConfigSchema.parse(input)).toThrow();
   });

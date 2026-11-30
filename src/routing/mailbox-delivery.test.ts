@@ -75,6 +75,10 @@ function createMasterClient() {
     close: vi.fn(),
     getMailboxLock: vi.fn().mockResolvedValue({ release }),
     search: vi.fn().mockResolvedValue([]),
+    fetchOne: vi.fn().mockResolvedValue({
+      uid: 432,
+      envelope: { messageId: MESSAGE_ID },
+    }),
     append: vi.fn().mockResolvedValue({ uid: 900 }),
     _release: release,
   };
@@ -109,6 +113,7 @@ const MASTER_CONFIG: MasterUserConfig = {
   enabled: true,
   username: 'mcpmaster',
   separator: '*',
+  allowInsecureAuth: true,
 };
 
 const CONFIG: MailboxDeliveryConfig = {
@@ -651,6 +656,44 @@ describe('MailboxDeliverer', () => {
     expect(r.results[0].warnings.map((w) => w.kind)).toContain(WARNING_KIND.AUDIT_LOG_SKIPPED);
   });
 
+  it('audits invalid email ids even when no valid UID remains', async () => {
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      emailIds: ['abc', 'def'],
+      confirm: true,
+    });
+
+    expect(r.results).toHaveLength(2);
+    expect(r.results.every((entry) => entry.error_kind === ERROR_KIND.INVALID_EMAIL_ID)).toBe(true);
+    expect(auditLog).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps earlier copied results and audits when a later APPEND fails', async () => {
+    source.fetchOne.mockImplementation(async (seq: string) =>
+      fetchResult({
+        uid: Number(seq),
+        source: rawMessage(`<supplier-${seq}@example.com>`),
+        envelope: {
+          messageId: `<supplier-${seq}@example.com>`,
+          subject: `Order ${seq}`,
+          from: [{ name: 'Supplier', address: 'supplier@example.com' }],
+        },
+      }),
+    );
+    master.append.mockResolvedValueOnce({ uid: 900 }).mockResolvedValueOnce(false);
+
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      emailIds: ['5', '6'],
+      confirm: true,
+    });
+
+    expect(r.success).toBe(false);
+    expect(r.results.map((entry) => entry.status)).toEqual(['copied', 'failed']);
+    expect(r.results[1].error_kind).toBe(ERROR_KIND.APPEND_FAILED);
+    expect(auditLog).toHaveBeenCalledTimes(2);
+  });
+
   it('reports invalid emailIds per item without stopping valid ones', async () => {
     const r = await deliverer.deliver({ ...BASE_ARGS, emailIds: ['abc', '5'], confirm: true });
 
@@ -681,6 +724,115 @@ describe('MailboxDeliverer', () => {
 
     expect(r.success).toBe(false);
     expect(r.error_kind).toBe(ERROR_KIND.CONNECTION_ERROR);
+  });
+
+  it('fails source_changed when UIDVALIDITY moves between resolution and FETCH', async () => {
+    let locks = 0;
+    source.getMailboxLock.mockImplementation(async () => {
+      locks += 1;
+      source.mailbox.uidValidity = locks === 1 ? 7n : 8n;
+      return { release: vi.fn() };
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.SOURCE_CHANGED);
+    expect(master.append).not.toHaveBeenCalled();
+  });
+
+  it('refuses mailbox names starting with "-" with a specific kind', async () => {
+    const badSource = await deliverer.deliver({ ...BASE_ARGS, sourceMailbox: '-Archive' });
+    expect(badSource.error_kind).toBe(ERROR_KIND.SOURCE_MAILBOX_INVALID);
+
+    const badDest = await deliverer.deliver({ ...BASE_ARGS, destMailbox: '-Archive' });
+    expect(badDest.error_kind).toBe(ERROR_KIND.DEST_MAILBOX_INVALID);
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it('refuses a destAddress starting with "-"', async () => {
+    const r = await deliverer.deliver({ ...BASE_ARGS, destAddress: '-bob@example.com' });
+    expect(r.error_kind).toBe(ERROR_KIND.DEST_ADDRESS_INVALID);
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it('does not treat a case-different Message-ID as an exact duplicate', async () => {
+    source.fetchOne.mockResolvedValue(
+      fetchResult({
+        envelope: {
+          messageId: '<job@example.com>',
+          subject: 'Order 12345',
+          from: [{ name: 'Supplier', address: 'supplier@example.com' }],
+        },
+      }),
+    );
+    master.search.mockResolvedValue([432]);
+    master.fetchOne.mockResolvedValue({
+      uid: 432,
+      envelope: { messageId: '<Job@example.com>' },
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('copied');
+    expect(master.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes doSTARTTLS when starttls=true and tls=false', async () => {
+    const config: MailboxDeliveryConfig = {
+      ...CONFIG,
+      masterUser: {
+        ...MASTER_CONFIG,
+        imap: {
+          host: '192.168.1.196',
+          port: 143,
+          tls: false,
+          starttls: true,
+          verifySsl: false,
+        },
+      },
+    };
+    const starttlsDeliverer = makeDeliverer(config);
+
+    await starttlsDeliverer.deliver(BASE_ARGS);
+
+    const opts = createClient.mock.calls[0][0] as ImapFlowOptions;
+    expect(opts.doSTARTTLS).toBe(true);
+    expect(opts.secure).toBe(false);
+  });
+
+  it('refuses a plaintext master login unless the test opt-in is set', async () => {
+    const config: MailboxDeliveryConfig = {
+      ...CONFIG,
+      masterUser: {
+        ...MASTER_CONFIG,
+        allowInsecureAuth: false,
+        imap: {
+          host: '192.168.1.196',
+          port: 143,
+          tls: false,
+          starttls: false,
+          verifySsl: false,
+        },
+      },
+    };
+    const insecureDeliverer = makeDeliverer(config);
+
+    const r = await insecureDeliverer.deliver(BASE_ARGS);
+
+    expect(r.error_kind).toBe(ERROR_KIND.MASTER_INSECURE_TRANSPORT);
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it('audits an invalid email id on a real write', async () => {
+    await deliverer.deliver({ ...BASE_ARGS, emailIds: ['abc', '5'], confirm: true });
+
+    const auditedUids = auditLog.mock.calls.map(
+      (call: unknown[]) => (call[2] as { source_uid: number }).source_uid,
+    );
+    expect(auditedUids).toContain(0);
+    expect(auditedUids).toContain(5);
   });
 
   it('never includes the password in a raw source error message', async () => {

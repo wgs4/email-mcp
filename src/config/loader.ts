@@ -333,6 +333,7 @@ function normalizeMasterUserConfig(
     username: raw.username,
     passwordFile: raw.password_file ? expandHome(raw.password_file) : undefined,
     separator: raw.separator,
+    allowInsecureAuth: raw.allow_insecure_auth,
     imap: raw.imap
       ? {
           host: raw.imap.host,

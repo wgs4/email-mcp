@@ -45,10 +45,16 @@ import type {
   MailboxDeliveryConfig,
   MasterUserConfig,
 } from '../types/index.js';
-import type { FetchedSource } from './cross-account-mover.js';
-import { fetchSourceMessage } from './cross-account-mover.js';
+import isPrivateOrLoopbackHost from '../utils/host.js';
+import type { FetchedSource, FetchedSourceMeta } from './cross-account-mover.js';
+import { fetchSourceMessage, fetchSourceMetadata } from './cross-account-mover.js';
 import type { DoveadmRunner } from './doveadm-delivery.js';
-import { deliverWithDoveadm, SshDoveadmRunner } from './doveadm-delivery.js';
+import {
+  deliverWithDoveadm,
+  destinationLockKey,
+  SshDoveadmRunner,
+  withDestinationLock,
+} from './doveadm-delivery.js';
 import type { ErrorKind, MoveWarning } from './error-kinds.js';
 import { ERROR_KIND, MoveError, WARNING_KIND } from './error-kinds.js';
 
@@ -176,6 +182,13 @@ export function validateDestAddress(
   allowedDomains: string[],
 ): { ok: true; address: string } | { ok: false; kind: string; message: string } {
   const normalized = address.trim().toLowerCase();
+  if (normalized.startsWith('-')) {
+    return {
+      ok: false,
+      kind: ERROR_KIND.DEST_ADDRESS_INVALID,
+      message: `destAddress "${address}" must not start with "-"`,
+    };
+  }
   if (!DEST_ADDRESS_RE.test(normalized)) {
     return {
       ok: false,
@@ -290,20 +303,22 @@ export async function resolveMasterPassword(
 
 interface FetchedItem {
   uid: number;
-  src: FetchedSource | null;
+  src: FetchedSource | FetchedSourceMeta | null;
   error: MoveError | null;
 }
 
 interface ResolvedUids {
   uids: number[];
   invalid: DeliverItemResult[];
+  /** UIDVALIDITY captured with the UID list; 0n when no UIDs were resolved. */
+  uidValidity: bigint;
 }
 
 function failedItem(
   uid: number | null,
   kind: string,
   message: string,
-  src?: FetchedSource,
+  src?: FetchedSourceMeta,
 ): DeliverItemResult {
   return {
     // 0 is the sentinel for "the caller's email_id never parsed into a UID".
@@ -319,6 +334,66 @@ function failedItem(
     error_message: message,
     warnings: [],
   };
+}
+
+function notAttemptedItem(item: FetchedItem): DeliverItemResult {
+  return {
+    source_uid: item.uid,
+    message_id: item.src?.messageId ?? null,
+    date: item.src?.internalDate ? item.src.internalDate.toISOString() : null,
+    from: item.src?.from ?? null,
+    subject: item.src?.subject ?? null,
+    size_bytes: item.src?.sizeBytes ?? null,
+    status: 'failed',
+    dest_uid: null,
+    error_kind: ERROR_KIND.NOT_ATTEMPTED,
+    error_message: 'not attempted: an earlier transport failure aborted the batch',
+    warnings: [],
+  };
+}
+
+/**
+ * F5: IMAP HEADER search is a case-insensitive substring match, so each
+ * candidate is FETCHed and its envelope Message-ID compared exactly.
+ */
+async function exactImapUids(
+  client: ImapFlow,
+  candidates: number[],
+  messageId: string,
+): Promise<number[]> {
+  return candidates.reduce<Promise<number[]>>(async (accP, uid) => {
+    const acc = await accP;
+    try {
+      const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
+      if (msg && msg.envelope?.messageId === messageId) {
+        acc.push(uid);
+      }
+    } catch {
+      // A candidate that cannot be read cannot be proven to be an exact match.
+    }
+    return acc;
+  }, Promise.resolve([]));
+}
+
+/** Empty/wildcard mailbox names and names starting with `-` are refused. */
+function sanitizeDeliveryMailbox(
+  name: string,
+  invalidKind: string,
+): { ok: true; name: string } | { ok: false; kind: string; message: string } {
+  let cleaned: string;
+  try {
+    cleaned = sanitizeMailboxName(name);
+  } catch (err) {
+    return { ok: false, kind: invalidKind, message: `invalid mailbox: ${errorText(err)}` };
+  }
+  if (cleaned.startsWith('-')) {
+    return {
+      ok: false,
+      kind: invalidKind,
+      message: `mailbox "${cleaned}" must not start with "-"`,
+    };
+  }
+  return { ok: true, name: cleaned };
 }
 
 /** One audit line per message on a real write. Never subject/body/password. */
@@ -434,7 +509,7 @@ async function logoutAndClose(client: ImapFlow): Promise<void> {
   }
 }
 
-/** One source message → dedup, APPEND (unless dry run), audit. */
+/** One source message → exact dedup, APPEND (unless dry run), audit. */
 async function deliverOne(
   client: ImapFlow,
   args: DeliverArgs,
@@ -443,11 +518,12 @@ async function deliverOne(
   password: string,
 ): Promise<DeliverItemResult> {
   const { uid, src, error } = item;
-  if (!src) {
+  if (!src || error) {
     const failed = failedItem(
       uid,
       error?.kind ?? ERROR_KIND.SOURCE_NOT_FOUND,
       redact(error?.message ?? '', password),
+      src ?? undefined,
     );
     // A real-write call audits every message it attempted, failed fetches too.
     if (args.confirm) {
@@ -455,6 +531,19 @@ async function deliverOne(
     }
     return failed;
   }
+  if (!('raw' in src) || !src.raw) {
+    const failed = failedItem(
+      uid,
+      ERROR_KIND.SOURCE_NOT_FOUND,
+      'raw source unavailable for the imap_master APPEND',
+      src,
+    );
+    if (args.confirm) {
+      await auditWrite(args, destMailbox, failed, password);
+    }
+    return failed;
+  }
+  const { raw } = src;
 
   const warnings: MoveWarning[] = [];
   const base = {
@@ -471,52 +560,63 @@ async function deliverOne(
   let errorMessage: string | null = null;
 
   try {
-    let dedupHit = false;
-    if (src.messageId) {
-      let found: number[] | false;
-      try {
-        found = await client.search({ header: { 'message-id': src.messageId } }, { uid: true });
-      } catch (err) {
-        throw classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
-      }
-      if (!Array.isArray(found)) {
-        throw new MoveError(
-          ERROR_KIND.CONNECTION_ERROR,
-          `destination Message-ID SEARCH in ${destMailbox} did not complete`,
-        );
-      }
-      if (found.length > 0) {
-        dedupHit = true;
-        [destUid] = found;
-      }
-    } else {
-      warnings.push({
-        kind: WARNING_KIND.NO_MESSAGE_ID,
-        message: `uid ${uid} has no Message-ID; duplicate detection is impossible`,
-      });
-    }
+    const outcome = await withDestinationLock(
+      destinationLockKey(args.destAddress, destMailbox),
+      async () => {
+        let dedupHit = false;
+        if (src.messageId) {
+          let found: number[] | false;
+          try {
+            found = await client.search({ header: { 'message-id': src.messageId } }, { uid: true });
+          } catch (err) {
+            throw classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
+          }
+          if (!Array.isArray(found)) {
+            throw new MoveError(
+              ERROR_KIND.CONNECTION_ERROR,
+              `destination Message-ID SEARCH in ${destMailbox} did not complete`,
+            );
+          }
+          const exact = await exactImapUids(client, found, src.messageId);
+          if (exact.length > 0) {
+            dedupHit = true;
+            [destUid] = exact;
+          }
+        } else {
+          warnings.push({
+            kind: WARNING_KIND.NO_MESSAGE_ID,
+            message: `uid ${uid} has no Message-ID; duplicate detection is impossible`,
+          });
+        }
 
-    if (dedupHit) {
-      status = args.confirm ? 'duplicate_skipped' : 'already_present';
-    } else if (!args.confirm) {
-      status = 'would_copy';
-    } else {
-      const flags = filterFlags(src.flags, args.markUnread);
-      let appended: Awaited<ReturnType<ImapFlow['append']>>;
-      try {
-        appended = await client.append(destMailbox, src.raw, flags, src.internalDate);
-      } catch (err) {
-        throw classifyImapError(err, ERROR_KIND.APPEND_FAILED);
-      }
-      if (!appended || typeof appended.uid !== 'number') {
-        throw new MoveError(
-          ERROR_KIND.APPEND_FAILED,
-          `APPEND to ${destMailbox} failed or returned no UID`,
-        );
-      }
-      status = 'copied';
-      destUid = appended.uid;
-    }
+        if (dedupHit) {
+          return {
+            status: (args.confirm ? 'duplicate_skipped' : 'already_present') as DeliverStatus,
+            destUid,
+          };
+        }
+        if (!args.confirm) {
+          return { status: 'would_copy' as DeliverStatus, destUid: null };
+        }
+
+        const flags = filterFlags(src.flags, args.markUnread);
+        let appended: Awaited<ReturnType<ImapFlow['append']>>;
+        try {
+          appended = await client.append(destMailbox, raw, flags, src.internalDate);
+        } catch (err) {
+          throw classifyImapError(err, ERROR_KIND.APPEND_FAILED);
+        }
+        if (!appended || typeof appended.uid !== 'number') {
+          throw new MoveError(
+            ERROR_KIND.APPEND_FAILED,
+            `APPEND to ${destMailbox} failed or returned no UID`,
+          );
+        }
+        return { status: 'copied' as DeliverStatus, destUid: appended.uid };
+      },
+    );
+    status = outcome.status;
+    destUid = outcome.destUid;
   } catch (err) {
     const mapped = classifyImapError(err, ERROR_KIND.APPEND_FAILED);
     status = 'failed';
@@ -607,19 +707,23 @@ export class MailboxDeliverer {
 
     try {
       // 1. Pure validation first — no network, no password file read.
-      try {
-        sourceMailbox = sanitizeMailboxName(args.sourceMailbox);
-      } catch (err) {
-        return failure(ERROR_KIND.SOURCE_NOT_FOUND, `invalid source mailbox: ${errorText(err)}`);
+      const sourceChecked = sanitizeDeliveryMailbox(
+        args.sourceMailbox,
+        ERROR_KIND.SOURCE_MAILBOX_INVALID,
+      );
+      if (!sourceChecked.ok) {
+        return failure(sourceChecked.kind, sourceChecked.message);
       }
-      try {
-        destMailbox = sanitizeMailboxName(args.destMailbox);
-      } catch (err) {
-        return failure(
-          ERROR_KIND.DEST_MAILBOX_NOT_FOUND,
-          `invalid destination mailbox: ${errorText(err)}`,
-        );
+      sourceMailbox = sourceChecked.name;
+
+      const destChecked = sanitizeDeliveryMailbox(
+        args.destMailbox,
+        ERROR_KIND.DEST_MAILBOX_INVALID,
+      );
+      if (!destChecked.ok) {
+        return failure(destChecked.kind, destChecked.message);
       }
+      destMailbox = destChecked.name;
 
       const hasIds = Array.isArray(args.emailIds) && args.emailIds.length > 0;
       const hasSearch = args.search !== undefined;
@@ -676,8 +780,13 @@ export class MailboxDeliverer {
         }
       }
 
-      // 4. Resolve the UID list. Search mode reads the source mailbox only.
-      const { uids, invalid } = await this.resolveUids(args, sourceAccount, sourceMailbox);
+      // 4. Resolve the UID list together with the source mailbox's
+      // UIDVALIDITY. UIDs mean nothing without the generation they belong to.
+      const { uids, invalid, uidValidity } = await this.resolveUids(
+        args,
+        sourceAccount,
+        sourceMailbox,
+      );
       if (uids.length > this.config.maxMessages) {
         return failure(
           ERROR_KIND.TOO_MANY_MESSAGES,
@@ -685,6 +794,12 @@ export class MailboxDeliverer {
         );
       }
       if (uids.length === 0) {
+        if (confirm && invalid.length > 0) {
+          await invalid.reduce<Promise<void>>(async (accP, result) => {
+            await accP;
+            await auditWrite(args, destMailbox, result, password);
+          }, Promise.resolve());
+        }
         return finish(invalid);
       }
 
@@ -701,15 +816,28 @@ export class MailboxDeliverer {
       }
 
       // 5. FETCH every source message read-only over IMAP, for both methods.
-      // One fetch failure does not stop the batch; it becomes a failed result.
+      // The doveadm path only needs metadata; the optional APPEND path needs
+      // the raw bytes. One fetch failure does not stop the batch.
       const fetched = await uids.reduce<Promise<FetchedItem[]>>(async (accP, uid) => {
         const acc = await accP;
         try {
-          acc.push({
-            uid,
-            src: await fetchSourceMessage(this.connections, sourceAccount, sourceMailbox, uid),
-            error: null,
-          });
+          const meta =
+            method === 'doveadm'
+              ? await fetchSourceMetadata(this.connections, sourceAccount, sourceMailbox, uid)
+              : await fetchSourceMessage(this.connections, sourceAccount, sourceMailbox, uid);
+          if (meta.uidValidity !== uidValidity) {
+            acc.push({
+              uid,
+              src: meta,
+              error: new MoveError(
+                ERROR_KIND.SOURCE_CHANGED,
+                `source mailbox UIDVALIDITY changed between UID resolution and FETCH ` +
+                  `(${String(uidValidity)} -> ${String(meta.uidValidity)})`,
+              ),
+            });
+          } else {
+            acc.push({ uid, src: meta, error: null });
+          }
         } catch (err) {
           acc.push({
             uid,
@@ -770,8 +898,14 @@ export class MailboxDeliverer {
     const runner =
       this.doveadmRunner ?? new SshDoveadmRunner(doveadm, { extraOptions: this.sshExtraOptions });
     const sourceUser = doveadm.sourceUsers[args.sourceAccount] ?? account.username;
+    if (sourceUser.startsWith('-')) {
+      throw new MoveError(
+        ERROR_KIND.SOURCE_USER_INVALID,
+        `source user "${sourceUser}" must not start with "-"`,
+      );
+    }
 
-    const results = await deliverWithDoveadm({
+    const outcome = await deliverWithDoveadm({
       runner,
       config: doveadm,
       sourceUser,
@@ -782,24 +916,29 @@ export class MailboxDeliverer {
       confirm: args.confirm,
       timeoutMs: doveadm.commandTimeoutSeconds * 1000,
       items: fetched,
-      // Audit each result as it finishes. A call-level ssh/sudo failure later
-      // must not erase the record of copies that already landed.
+      // Audit each item as it reaches its audit point. A later transport
+      // failure cannot erase copies that already landed.
       onResult: args.confirm
         ? async (result) => auditWrite(args, destMailbox, result, undefined)
         : undefined,
     });
-    const all = [...invalid, ...results];
+    const all = [...invalid, ...outcome.results];
 
-    if (!args.confirm) {
+    if (args.confirm) {
+      await invalid.reduce<Promise<void>>(async (accP, result) => {
+        await accP;
+        await auditWrite(args, destMailbox, result, undefined);
+      }, Promise.resolve());
+    } else if (all.length > 0) {
       await auditDryRun(args, sourceMailbox, destMailbox, destAddress, all, undefined);
     }
 
     return {
-      success: !all.some((r) => r.status === 'failed'),
+      success: outcome.error === null && !all.some((r) => r.status === 'failed'),
       dry_run: !args.confirm,
       method: 'doveadm',
-      error_kind: null,
-      error_message: null,
+      error_kind: outcome.error?.kind ?? null,
+      error_message: outcome.error?.message ?? null,
       source_account: args.sourceAccount,
       source_mailbox: sourceMailbox,
       dest_address: destAddress,
@@ -821,19 +960,40 @@ export class MailboxDeliverer {
     password: string | undefined,
   ): Promise<DeliverResult & { method: DeliveryMethod }> {
     const { masterUser } = this.config;
-    if (!masterUser || !password) {
+    if (!masterUser?.username || !password) {
       throw new MoveError(
         ERROR_KIND.METHOD_NOT_ENABLED,
-        'imap_master is not configured or has no password',
+        'imap_master is not configured, has no username, or has no password',
+      );
+    }
+    if (masterUser.username.startsWith('-')) {
+      throw new MoveError(
+        ERROR_KIND.SOURCE_USER_INVALID,
+        `master user "${masterUser.username}" must not start with "-"`,
       );
     }
 
     const server = masterUser.imap ?? account.imap;
+    if (
+      !server.tls &&
+      !server.starttls &&
+      (!masterUser.allowInsecureAuth || !isPrivateOrLoopbackHost(server.host))
+    ) {
+      throw new MoveError(
+        ERROR_KIND.MASTER_INSECURE_TRANSPORT,
+        'master-user login would run over plaintext IMAP; set starttls=true or tls=true ' +
+          '(allow_insecure_auth is a loopback/private test opt-in only)',
+      );
+    }
+
     const loginUser = buildMasterLoginUser(destAddress, masterUser.separator, masterUser.username);
     const client = this.createClient({
       host: server.host,
       port: server.port,
       secure: server.tls,
+      // doSTARTTLS makes STARTTLS mandatory: imapflow fails the connection
+      // before LOGIN if the server does not offer it.
+      ...(server.starttls && !server.tls ? { doSTARTTLS: true } : {}),
       tls: { rejectUnauthorized: server.verifySsl },
       auth: { user: loginUser, pass: password },
       logger: false,
@@ -859,26 +1019,44 @@ export class MailboxDeliverer {
           throw destLockError(err, destMailbox, password);
         }
 
+        const batchError: { error: MoveError | null } = { error: null };
         const results = await fetched.reduce<Promise<DeliverItemResult[]>>(async (accP, item) => {
           const acc = await accP;
-          acc.push(await deliverOne(client, args, destMailbox, item, password));
+          if (batchError.error) {
+            const skipped = notAttemptedItem(item);
+            if (args.confirm) await auditWrite(args, destMailbox, skipped, password);
+            acc.push(skipped);
+            return acc;
+          }
+          try {
+            acc.push(await deliverOne(client, args, destMailbox, item, password));
+          } catch (err) {
+            batchError.error =
+              err instanceof MoveError ? err : classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
+            const skipped = notAttemptedItem(item);
+            if (args.confirm) await auditWrite(args, destMailbox, skipped, password);
+            acc.push(skipped);
+          }
           return acc;
         }, Promise.resolve([]));
 
         const all = [...invalid, ...results];
 
-        // A dry run audits one summary line; a real write audits per message
-        // (inside deliverOne). Audit failure is a warning, never a failure.
-        if (!args.confirm) {
+        if (args.confirm) {
+          await invalid.reduce<Promise<void>>(async (accP, result) => {
+            await accP;
+            await auditWrite(args, destMailbox, result, password);
+          }, Promise.resolve());
+        } else if (all.length > 0) {
           await auditDryRun(args, sourceMailbox, destMailbox, destAddress, all, password);
         }
 
         return {
-          success: !all.some((r) => r.status === 'failed'),
+          success: batchError.error === null && !all.some((r) => r.status === 'failed'),
           dry_run: !args.confirm,
           method: 'imap_master',
-          error_kind: null,
-          error_message: null,
+          error_kind: batchError.error?.kind ?? null,
+          error_message: batchError.error?.message ?? null,
           source_account: args.sourceAccount,
           source_mailbox: sourceMailbox,
           dest_address: destAddress,
@@ -887,7 +1065,11 @@ export class MailboxDeliverer {
           results: all,
         };
       } finally {
-        lock?.release();
+        try {
+          lock?.release();
+        } catch {
+          // The results are already built; a release failure must not erase them.
+        }
       }
     } finally {
       await logoutAndClose(client);
@@ -915,6 +1097,13 @@ export class MailboxDeliverer {
         throw classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
       }
       try {
+        const uidValidity = client.mailbox ? client.mailbox.uidValidity : undefined;
+        if (typeof uidValidity !== 'bigint') {
+          throw new MoveError(
+            ERROR_KIND.CONNECTION_ERROR,
+            `source mailbox "${sourceMailbox}" did not report UIDVALIDITY`,
+          );
+        }
         const { criteria } = buildSearchCriteria(args.search as SearchParams, {
           isGmail: this.connections.getAccount(sourceAccount).imap.host === 'imap.gmail.com',
         });
@@ -925,7 +1114,7 @@ export class MailboxDeliverer {
             `UID SEARCH in ${sourceMailbox} did not complete`,
           );
         }
-        return { uids: found, invalid: [] };
+        return { uids: found, invalid: [], uidValidity };
       } catch (err) {
         throw classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
       } finally {
@@ -949,6 +1138,35 @@ export class MailboxDeliverer {
       }
       uids.push(uid);
     });
-    return { uids, invalid };
+
+    if (uids.length === 0) {
+      return { uids, invalid, uidValidity: 0n };
+    }
+
+    // Direct UIDs still need the generation they came from. Opening the
+    // mailbox is the only way to read UIDVALIDITY; the fetch pass re-checks it.
+    const client = await this.connections.getImapClient(sourceAccount);
+    let lock: { release: () => void } | undefined;
+    try {
+      lock = await client.getMailboxLock(sourceMailbox);
+      const uidValidity = client.mailbox ? client.mailbox.uidValidity : undefined;
+      if (typeof uidValidity !== 'bigint') {
+        throw new MoveError(
+          ERROR_KIND.CONNECTION_ERROR,
+          `source mailbox "${sourceMailbox}" did not report UIDVALIDITY`,
+        );
+      }
+      return { uids, invalid, uidValidity };
+    } catch (err) {
+      if (NONEXISTENT_RE.test(errorText(err))) {
+        throw new MoveError(
+          ERROR_KIND.SOURCE_NOT_FOUND,
+          `source mailbox "${sourceMailbox}" does not exist`,
+        );
+      }
+      throw classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
+    } finally {
+      lock?.release();
+    }
   }
 }

@@ -17,13 +17,17 @@
  * optional master-user IMAP path against Dovecot itself.
  */
 
+import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import { ImapFlow } from 'imapflow';
 
 import ConnectionManager from '../connections/manager.js';
 import { MailboxDeliverer } from '../routing/mailbox-delivery.js';
 import type { AccountConfig } from '../types/index.js';
+
+const execFileAsync = promisify(execFile);
 
 const DOVECOT_HOST = process.env.EMAIL_MCP_DOVECOT_TEST_HOST ?? '';
 const DOVECOT_PORT = Number.parseInt(process.env.EMAIL_MCP_DOVECOT_TEST_PORT ?? '31143', 10);
@@ -56,6 +60,10 @@ const INTERNALDATE_DFLOW = new Date('2023-02-14T10:15:00.000Z');
 const INTERNALDATE_DSEEN = new Date('2023-02-14T10:20:00.000Z');
 const INTERNALDATE_DTHREAD_1 = new Date('2023-02-14T10:25:00.000Z');
 const INTERNALDATE_DTHREAD_2 = new Date('2023-02-14T10:30:00.000Z');
+const INTERNALDATE_WFLOW = new Date('2023-02-14T11:15:00.000Z');
+const INTERNALDATE_CFLOW = new Date('2023-02-14T11:20:00.000Z');
+const INTERNALDATE_CASE_UPPER = new Date('2023-02-14T11:25:00.000Z');
+const INTERNALDATE_CASE_LOWER = new Date('2023-02-14T11:30:00.000Z');
 
 type SeedKey =
   | 'flow'
@@ -65,7 +73,11 @@ type SeedKey =
   | 'dflow'
   | 'dseen'
   | 'dthread1'
-  | 'dthread2';
+  | 'dthread2'
+  | 'wflow'
+  | 'cflow'
+  | 'caseupper'
+  | 'caselower';
 
 interface SeedSpec {
   key: SeedKey;
@@ -137,24 +149,26 @@ interface FoundMessage {
  */
 async function findMessage(client: ImapFlow, messageId: string): Promise<FoundMessage | null> {
   const uids = await client.search({ header: { 'Message-ID': messageId } }, { uid: true });
-  if (uids.length === 0) return null;
 
-  const message = await client.fetchOne(
-    uids[0],
-    { source: true, flags: true, internalDate: true, envelope: true, size: true },
-    { uid: true },
-  );
-  if (!message || !message.source) {
-    throw new Error(`FETCH returned no source for ${messageId}`);
+  // HEADER search is case-insensitive. Two fixtures differ only by Message-ID
+  // case, so pick the candidate whose envelope matches exactly.
+  for (const uid of uids) {
+    const message = await client.fetchOne(
+      uid,
+      { source: true, flags: true, internalDate: true, envelope: true, size: true },
+      { uid: true },
+    );
+    if (!message || !message.source) continue;
+    if (message.envelope?.messageId !== messageId) continue;
+    return {
+      uid: message.uid,
+      source: message.source,
+      flags: message.flags ?? new Set<string>(),
+      internalDate: new Date(message.internalDate ?? 0),
+      subject: message.envelope?.subject,
+    };
   }
-
-  return {
-    uid: message.uid,
-    source: message.source,
-    flags: message.flags ?? new Set<string>(),
-    internalDate: new Date(message.internalDate ?? 0),
-    subject: message.envelope?.subject,
-  };
+  return null;
 }
 
 async function withClient<T>(
@@ -272,6 +286,7 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
       enabled: true,
       username: MASTER_USER,
       separator: '*',
+      allowInsecureAuth: true,
       imap: IMAP_CONFIG,
     };
 
@@ -348,6 +363,34 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
         flags: [],
         internalDate: INTERNALDATE_DTHREAD_2,
         inReplyTo: messageIdFor('dthread1'),
+      },
+      {
+        key: 'wflow',
+        subject: `${MARKER} wrapper flow`,
+        messageId: messageIdFor('wflow'),
+        flags: [],
+        internalDate: INTERNALDATE_WFLOW,
+      },
+      {
+        key: 'cflow',
+        subject: `${MARKER} concurrency flow`,
+        messageId: messageIdFor('cflow'),
+        flags: [],
+        internalDate: INTERNALDATE_CFLOW,
+      },
+      {
+        key: 'caseupper',
+        subject: `${MARKER} case upper`,
+        messageId: `<${MARKER}-Case@test.local>`,
+        flags: [],
+        internalDate: INTERNALDATE_CASE_UPPER,
+      },
+      {
+        key: 'caselower',
+        subject: `${MARKER} case lower`,
+        messageId: `<${MARKER}-case@test.local>`,
+        flags: [],
+        internalDate: INTERNALDATE_CASE_LOWER,
       },
     ];
 
@@ -902,6 +945,126 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
       if (!bobCopy) throw new Error('bob copy of the seen message not found');
       expect(bobCopy.flags.has('\\Seen')).toBe(true);
       expect(bobCopy.source.equals(seen.aliceSource)).toBe(true);
+    });
+
+    it('serializes concurrent deliveries to the same destination', async () => {
+      const flow = seeded.get('cflow');
+      if (!flow) throw new Error('cflow fixture missing');
+
+      const call = () =>
+        deliverer.deliver({
+          sourceAccount: 'alice',
+          sourceMailbox: 'INBOX',
+          emailIds: [String(flow.uid)],
+          destAddress: BOB,
+          destMailbox: 'INBOX',
+          markUnread: true,
+          confirm: true,
+          method: 'doveadm',
+        });
+      const [first, second] = await Promise.all([call(), call()]);
+
+      expect([first.results[0]?.status, second.results[0]?.status].sort()).toEqual([
+        'copied',
+        'duplicate_skipped',
+      ]);
+      const matches = await findUidsInMailbox(BOB, BOB_PASSWORD, 'INBOX', flow.spec.messageId);
+      expect(matches).toHaveLength(1);
+    });
+
+    it('keeps case-different Message-IDs as distinct messages', async () => {
+      const upper = seeded.get('caseupper');
+      const lower = seeded.get('caselower');
+      if (!upper || !lower) throw new Error('case fixtures missing');
+
+      for (const flow of [upper, lower]) {
+        const result = await deliverer.deliver({
+          sourceAccount: 'alice',
+          sourceMailbox: 'INBOX',
+          emailIds: [String(flow.uid)],
+          destAddress: BOB,
+          destMailbox: 'INBOX',
+          markUnread: true,
+          confirm: true,
+          method: 'doveadm',
+        });
+        expect(result.success).toBe(true);
+        expect(result.results[0]?.status).toBe('copied');
+      }
+
+      expect(await findInMailbox(BOB, BOB_PASSWORD, 'INBOX', upper.spec.messageId)).not.toBeNull();
+      expect(await findInMailbox(BOB, BOB_PASSWORD, 'INBOX', lower.spec.messageId)).not.toBeNull();
+    });
+
+    it('dry run and confirm work through the optional hardening wrapper', async () => {
+      const flow = seeded.get('wflow');
+      const doveadmConfig = deliveryConfig.doveadm;
+      if (!flow || !doveadmConfig) throw new Error('wrapper fixtures missing');
+
+      const wrapped = new MailboxDeliverer(
+        connections,
+        {
+          ...deliveryConfig,
+          doveadm: {
+            ...doveadmConfig,
+            sshHost: `wrapped@${DOVECOT_HOST}`,
+            doveadmPath: '/usr/local/sbin/email-mcp-doveadm',
+          },
+        },
+        deps,
+      );
+
+      const dry = await wrapped.deliver({
+        sourceAccount: 'alice',
+        sourceMailbox: 'INBOX',
+        emailIds: [String(flow.uid)],
+        destAddress: BOB,
+        destMailbox: 'INBOX',
+        markUnread: true,
+        confirm: false,
+        method: 'doveadm',
+      });
+      expect(dry.success).toBe(true);
+      expect(dry.results[0]?.status).toBe('would_copy');
+
+      const real = await wrapped.deliver({
+        sourceAccount: 'alice',
+        sourceMailbox: 'INBOX',
+        emailIds: [String(flow.uid)],
+        destAddress: BOB,
+        destMailbox: 'INBOX',
+        markUnread: true,
+        confirm: true,
+        method: 'doveadm',
+      });
+      expect(real.success).toBe(true);
+      expect(real.results[0]?.status).toBe('copied');
+
+      const copy = await findInMailbox(BOB, BOB_PASSWORD, 'INBOX', flow.spec.messageId);
+      if (!copy) throw new Error('wrapper copy not found');
+      expect(copy.source.equals(flow.aliceSource)).toBe(true);
+      expect(copy.flags.has('\\Seen')).toBe(false);
+    });
+
+    it('the hardening wrapper refuses -o when invoked directly', async () => {
+      const sshArgs = [
+        '-i',
+        SSH_KEY,
+        '-p',
+        String(DOVECOT_SSH_PORT),
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'StrictHostKeyChecking=no',
+        '-o',
+        'UserKnownHostsFile=/dev/null',
+        `wrapped@${DOVECOT_HOST}`,
+        '/usr/local/sbin/email-mcp-doveadm -o mail_plugins=imap',
+      ];
+
+      await expect(execFileAsync('ssh', sshArgs)).rejects.toMatchObject({
+        stderr: expect.stringContaining('refused'),
+      });
     });
   });
 });

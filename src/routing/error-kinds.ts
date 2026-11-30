@@ -81,6 +81,18 @@ export const ERROR_KIND = {
   DOVEADM_FAILED: 'doveadm_failed',
   /** doveadm cannot dedup or find a copy without a Message-ID (item failure). */
   NO_MESSAGE_ID: 'no_message_id',
+  /** The source mailbox's UIDVALIDITY changed between UID resolution and FETCH. */
+  SOURCE_CHANGED: 'source_changed',
+  /** A batch transport failure left this item unprocessed. */
+  NOT_ATTEMPTED: 'not_attempted',
+  /** Source mailbox name is empty, wildcarded or starts with '-'. */
+  SOURCE_MAILBOX_INVALID: 'source_mailbox_invalid',
+  /** Destination mailbox name is empty, wildcarded or starts with '-'. */
+  DEST_MAILBOX_INVALID: 'dest_mailbox_invalid',
+  /** A doveadm user value starts with '-'. */
+  SOURCE_USER_INVALID: 'source_user_invalid',
+  /** The optional master-user login would run over plaintext IMAP. */
+  MASTER_INSECURE_TRANSPORT: 'master_insecure_transport',
 } as const;
 
 export type ErrorKind = (typeof ERROR_KIND)[keyof typeof ERROR_KIND];
@@ -103,6 +115,10 @@ export const WARNING_KIND = {
   NO_MESSAGE_ID: 'no_message_id',
   /** doveadm copy succeeded but the new UID could not be located afterwards. */
   DEST_UID_UNKNOWN: 'dest_uid_unknown',
+  /** The post-copy search did not identify exactly one new UID. */
+  DEST_UID_AMBIGUOUS: 'dest_uid_ambiguous',
+  /** The copy landed but the flag cleanup failed. */
+  UNREAD_FLAG_FAILED: 'unread_flag_failed',
 } as const;
 
 export type WarningKind = (typeof WARNING_KIND)[keyof typeof WARNING_KIND];
