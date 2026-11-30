@@ -138,3 +138,30 @@ tls = true
 # max_results = 2000
 # concurrency = 3
 
+# ============================================================
+# DOVECOT MASTER-USER DELIVERY (optional, OFF by default)
+# Copies messages into any mailbox on the same Dovecot server using a
+# dedicated master-user login, without the recipient's password. The master
+# password can read and write EVERY mailbox on the server, so keep it in a
+# mode-600 file (or EMAIL_MCP_MASTER_PASSWORD) and read
+# docs/deliver-copy-to-mailbox.md before enabling this.
+# ============================================================
+
+# [master_user]
+# enabled = false                       # tool is registered only when true
+# username = "mcp-deliver"              # Dovecot master user name
+# password_file = "~/.config/email-mcp/master-user.pass"  # first line, trimmed
+# # Env EMAIL_MCP_MASTER_PASSWORD overrides password_file.
+# separator = "*"                       # Dovecot auth_master_user_separator
+# allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # REQUIRED, non-empty
+# max_messages = 50                     # cap per call (1..500)
+#
+# # Optional: IMAP server for the master login. When absent, use the SOURCE
+# # account's [accounts.imap].
+# [master_user.imap]
+# host = "mail.example.com"
+# port = 993
+# tls = true
+# starttls = false
+# verify_ssl = true
+

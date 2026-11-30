@@ -511,6 +511,16 @@ then re-run `pnpm db:migrate`. Production rollback is a Postgres backup plus a
 forward fix. Run `pnpm db:migrate` after pulling code that adds new
 `migrations/NNN_*.sql` files; the routing tools assume the schema is current.
 
+### Deliver a copy into another mailbox (Dovecot master user)
+
+`deliver_copy_to_mailbox` copies messages from a configured account into any mailbox on the same
+Dovecot server through a dedicated master-user login, so the recipient's password is never needed.
+It is off by default and registered only when `[master_user] enabled = true` and
+`settings.read_only = false`. The raw message is appended byte-for-byte, INTERNALDATE is kept, and
+the copy arrives unread by default. Destination domains must be in `allowed_domains`; `confirm=false`
+is a dry run that writes nothing. Server setup, the password file, the worked example and the
+doveadm follow-up are in **[docs/deliver-copy-to-mailbox.md](docs/deliver-copy-to-mailbox.md)**.
+
 ### Email Scheduling
 
 The scheduler enables future email delivery with a layered architecture:
