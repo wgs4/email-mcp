@@ -6,7 +6,7 @@ Status: approved by PM, 2026-11-30. Size: Medium.
 
 `cross_account_copy` copies a message into another **configured** account with IMAP APPEND. It needs
 that account's own password. An admin often must give a colleague a copy of a thread they were not on
-("put the 5 supplier emails into Melissa's INBOX so she reads them as if she was Cc'd"). We do not have
+("put the 5 supplier emails into a colleague's INBOX so they read them as if they were Cc'd"). We do not have
 the colleague's password, and we must not need it.
 
 Dovecot supports **master-user login**: log in as `<user><separator><masteruser>` with the master
@@ -71,7 +71,7 @@ Input (zod):
 | `sourceMailbox` | string | `INBOX` | sanitized with `sanitizeMailboxName` |
 | `emailIds` | string \| string[] | — | source UIDs. Exactly one of `emailIds` / `search` |
 | `search` | object | — | `{ from?, to?, subject?, query?, since?, before?, on? }` → `SearchParams` → `buildSearchCriteria` (reuse `src/services/search-criteria.ts`), run as UID SEARCH in the source mailbox |
-| `destAddress` | string | — | the target mailbox owner, e.g. `melissa@example.com`; lower-cased; must match `local@domain` and its domain must be in `allowed_domains` (exact match, no subdomain wildcard) |
+| `destAddress` | string | — | the target mailbox owner, e.g. `colleague@example.com`; lower-cased; must match `local@domain` and its domain must be in `allowed_domains` (exact match, no subdomain wildcard) |
 | `destMailbox` | string | `INBOX` | sanitized |
 | `markUnread` | boolean | `true` | true: append with NO `\Seen`. false: keep source flags |
 | `confirm` | boolean | `false` | false = **dry run** (writes nothing). true = write |
@@ -111,7 +111,7 @@ nothing. Zero resolved UIDs → success with an empty list and a clear message.
 
 ### Output
 
-Text header (`Dry run: 3 would be copied to melissa@… INBOX, 1 already present. Nothing was written.
+Text header (`Dry run: 3 would be copied to colleague@… INBOX, 1 already present. Nothing was written.
 Call again with confirm=true to copy.` / `Copied 4/5 (1 already present, 0 failed).`) followed by the
 JSON result:
 
