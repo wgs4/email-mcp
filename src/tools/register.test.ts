@@ -10,6 +10,7 @@ vi.mock('./calendar.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./contacts.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./cross-account-copy.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./cross-account-move.tool.js', () => ({ default: vi.fn() }));
+vi.mock('./deliver-copy.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./drafts.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./emails.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./export.tool.js', () => ({ default: vi.fn() }));
@@ -34,6 +35,7 @@ import registerAccountsTools from './accounts.tool.js';
 import registerBulkTools from './bulk.tool.js';
 import registerCrossAccountCopyTool from './cross-account-copy.tool.js';
 import registerCrossAccountMoveTool from './cross-account-move.tool.js';
+import registerDeliverCopyTool from './deliver-copy.tool.js';
 import registerDraftTools from './drafts.tool.js';
 import registerEmailsTools from './emails.tool.js';
 import registerFolderTools from './folders.tool.js';
@@ -44,7 +46,7 @@ import registerSchedulerTools from './scheduler.tool.js';
 import registerSendTools from './send.tool.js';
 import { registerTemplateWriteTools } from './templates.tool.js';
 
-function createConfig(readOnly: boolean): AppConfig {
+function createConfig(readOnly: boolean, masterUser?: AppConfig['masterUser']): AppConfig {
   return {
     settings: {
       rateLimit: 10,
@@ -68,6 +70,7 @@ function createConfig(readOnly: boolean): AppConfig {
     },
     accounts: [],
     searches: [],
+    masterUser,
   };
 }
 
@@ -138,6 +141,45 @@ describe('registerAllTools', () => {
     expect(registerFolderTools).not.toHaveBeenCalled();
     expect(registerTemplateWriteTools).not.toHaveBeenCalled();
     expect(registerSchedulerTools).not.toHaveBeenCalled();
+  });
+
+  it('registers deliver_copy_to_mailbox only when master_user enabled and not read-only', () => {
+    const call = (cfg: AppConfig) =>
+      registerAllTools(
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        cfg,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+    const masterUser = {
+      enabled: true,
+      username: 'mcpmaster',
+      separator: '*',
+      allowedDomains: ['example.com'],
+      maxMessages: 50,
+    };
+
+    call(createConfig(false));
+    expect(registerDeliverCopyTool).not.toHaveBeenCalled();
+
+    call(createConfig(false, { ...masterUser, enabled: false }));
+    expect(registerDeliverCopyTool).not.toHaveBeenCalled();
+
+    call(createConfig(false, masterUser));
+    expect(registerDeliverCopyTool).toHaveBeenCalledTimes(1);
+
+    // read_only wins even when master_user is enabled.
+    call(createConfig(true, masterUser));
+    expect(registerDeliverCopyTool).toHaveBeenCalledTimes(1);
   });
 
   it('registers maildir tools only when [maildir] enabled = true', () => {
