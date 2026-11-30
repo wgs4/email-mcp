@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import { ImapFlow } from 'imapflow';
 
 import ConnectionManager from '../connections/manager.js';
+import { SshDoveadmRunner } from '../routing/doveadm-delivery.js';
 import { MailboxDeliverer } from '../routing/mailbox-delivery.js';
 import type { AccountConfig } from '../types/index.js';
 
@@ -64,6 +65,7 @@ const INTERNALDATE_WFLOW = new Date('2023-02-14T11:15:00.000Z');
 const INTERNALDATE_CFLOW = new Date('2023-02-14T11:20:00.000Z');
 const INTERNALDATE_CASE_UPPER = new Date('2023-02-14T11:25:00.000Z');
 const INTERNALDATE_CASE_LOWER = new Date('2023-02-14T11:30:00.000Z');
+const INTERNALDATE_GFLOW = new Date('2023-02-14T11:35:00.000Z');
 
 type SeedKey =
   | 'flow'
@@ -77,7 +79,8 @@ type SeedKey =
   | 'wflow'
   | 'cflow'
   | 'caseupper'
-  | 'caselower';
+  | 'caselower'
+  | 'gflow';
 
 interface SeedSpec {
   key: SeedKey;
@@ -391,6 +394,13 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
         messageId: `<${MARKER}-case@test.local>`,
         flags: [],
         internalDate: INTERNALDATE_CASE_LOWER,
+      },
+      {
+        key: 'gflow',
+        subject: `${MARKER} guid binding`,
+        messageId: messageIdFor('gflow'),
+        flags: [],
+        internalDate: INTERNALDATE_GFLOW,
       },
     ];
 
@@ -951,19 +961,21 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
       const flow = seeded.get('cflow');
       if (!flow) throw new Error('cflow fixture missing');
 
-      const call = () =>
+      const call = (destMailbox: string) =>
         deliverer.deliver({
           sourceAccount: 'alice',
           sourceMailbox: 'INBOX',
           emailIds: [String(flow.uid)],
           destAddress: BOB,
-          destMailbox: 'INBOX',
+          destMailbox,
           markUnread: true,
           confirm: true,
           method: 'doveadm',
         });
-      const [first, second] = await Promise.all([call(), call()]);
+      const [first, second] = await Promise.all([call('INBOX'), call('inbox')]);
 
+      expect(first.dest_mailbox).toBe('INBOX');
+      expect(second.dest_mailbox).toBe('INBOX');
       expect([first.results[0]?.status, second.results[0]?.status].sort()).toEqual([
         'copied',
         'duplicate_skipped',
@@ -1065,6 +1077,40 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
       await expect(execFileAsync('ssh', sshArgs)).rejects.toMatchObject({
         stderr: expect.stringContaining('refused'),
       });
+    });
+
+    it('a COPY with a wrong GUID copies nothing', async () => {
+      const flow = seeded.get('gflow');
+      const doveadmConfig = deliveryConfig.doveadm;
+      if (!flow || !doveadmConfig) throw new Error('guid fixture missing');
+
+      expect(await findInMailbox(BOB, BOB_PASSWORD, 'INBOX', flow.spec.messageId)).toBeNull();
+
+      const runner = new SshDoveadmRunner(doveadmConfig, {
+        extraOptions: deps?.sshExtraOptions,
+      });
+      const result = await runner.run(
+        'copy',
+        [
+          '-u',
+          BOB,
+          '--',
+          'INBOX',
+          'user',
+          ALICE,
+          'mailbox',
+          'INBOX',
+          'uid',
+          String(flow.uid),
+          'guid',
+          '00000000000000000000000000000000',
+        ],
+        { timeoutMs: 60_000, maxBytes: 1024 * 1024 },
+      );
+
+      expect(result.exitCode).toBe(0);
+      const matches = await findUidsInMailbox(BOB, BOB_PASSWORD, 'INBOX', flow.spec.messageId);
+      expect(matches).toHaveLength(0);
     });
   });
 });

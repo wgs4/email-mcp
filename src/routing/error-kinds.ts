@@ -93,6 +93,10 @@ export const ERROR_KIND = {
   SOURCE_USER_INVALID: 'source_user_invalid',
   /** The optional master-user login would run over plaintext IMAP. */
   MASTER_INSECURE_TRANSPORT: 'master_insecure_transport',
+  /** A dedup candidate could not be read, so "no duplicate" is unproven. */
+  DEDUP_INCONCLUSIVE: 'dedup_inconclusive',
+  /** COPY/APPEND may have reached the server but its outcome was not acknowledged. */
+  DELIVERY_OUTCOME_UNKNOWN: 'delivery_outcome_unknown',
 } as const;
 
 export type ErrorKind = (typeof ERROR_KIND)[keyof typeof ERROR_KIND];

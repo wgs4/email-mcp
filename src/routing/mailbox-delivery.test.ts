@@ -835,6 +835,87 @@ describe('MailboxDeliverer', () => {
     expect(auditedUids).toContain(5);
   });
 
+  it('canonicalizes INBOX for the destination lock and server calls', async () => {
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      sourceMailbox: 'inbox',
+      destMailbox: 'inbox',
+      confirm: true,
+    });
+
+    expect(r.source_mailbox).toBe('INBOX');
+    expect(r.dest_mailbox).toBe('INBOX');
+    expect(master.getMailboxLock).toHaveBeenCalledWith('INBOX');
+    expect(master.append).toHaveBeenCalledWith(
+      'INBOX',
+      rawMessage(),
+      ['\\Flagged', '$Custom'],
+      INTERNAL_DATE,
+    );
+  });
+
+  it('fails dedup_inconclusive when a candidate cannot be read', async () => {
+    master.search.mockResolvedValue([432]);
+    master.fetchOne.mockRejectedValue(new Error('connection reset during candidate fetch'));
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.DEDUP_INCONCLUSIVE);
+    expect(master.append).not.toHaveBeenCalled();
+  });
+
+  it('fails dedup_inconclusive when a candidate has no readable Message-ID', async () => {
+    master.search.mockResolvedValue([432]);
+    master.fetchOne.mockResolvedValue({ uid: 432, envelope: {} });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.DEDUP_INCONCLUSIVE);
+    expect(master.append).not.toHaveBeenCalled();
+  });
+
+  it('skips a candidate confirmed gone and proceeds with APPEND', async () => {
+    master.search.mockResolvedValue([432]);
+    master.fetchOne.mockResolvedValue(false);
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('copied');
+    expect(master.append).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the current item delivery_outcome_unknown when APPEND loses its ack', async () => {
+    source.fetchOne.mockImplementation(async (seq: string) =>
+      fetchResult({
+        uid: Number(seq),
+        source: rawMessage(`<supplier-${seq}@example.com>`),
+        envelope: {
+          messageId: `<supplier-${seq}@example.com>`,
+          subject: `Order ${seq}`,
+          from: [{ name: 'Supplier', address: 'supplier@example.com' }],
+        },
+      }),
+    );
+    master.append.mockRejectedValueOnce(new Error('socket closed while awaiting APPEND'));
+
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      emailIds: ['5', '6'],
+      confirm: true,
+    });
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN);
+    expect(r.results.map((entry) => entry.error_kind)).toEqual([
+      ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+      ERROR_KIND.NOT_ATTEMPTED,
+    ]);
+    expect(auditLog).toHaveBeenCalledTimes(2);
+    expect(String(auditLog.mock.calls[0][4])).toContain('outcome is unknown');
+  });
+
   it('never includes the password in a raw source error message', async () => {
     source.getMailboxLock.mockRejectedValue(new MoveError(ERROR_KIND.CONNECTION_ERROR, PASSWORD));
 

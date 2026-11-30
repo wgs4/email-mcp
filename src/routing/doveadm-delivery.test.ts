@@ -17,7 +17,9 @@ import {
   buildDoveadmCommand,
   buildDoveadmSshArgs,
   DOVEADM_MAX_OUTPUT_BYTES,
+  extractDoveadmGuid,
   extractDoveadmMessageId,
+  isUsableDoveadmGuid,
   isUsableMessageId,
   parseDoveadmUids,
 } from './doveadm-delivery.js';
@@ -26,6 +28,7 @@ import type { DeliverArgs } from './mailbox-delivery.js';
 import { MailboxDeliverer } from './mailbox-delivery.js';
 
 const MESSAGE_ID = '<supplier-2026-11@example.com>';
+const TEST_GUID = '1796070332.M327017P2629.3252474db49c,S=102,W=108';
 const INTERNAL_DATE = new Date('2026-11-02T09:30:00.000Z');
 
 function rawMessage(messageId = MESSAGE_ID): Buffer {
@@ -143,7 +146,7 @@ function happyPath(overrides: Partial<Record<DoveadmSubcommand, Handler>> = {}):
       return override(subcommand, args, callIndex);
     }
     if (subcommand === 'fetch') {
-      return ok(`hdr.message-id: ${MESSAGE_ID}`);
+      return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
     }
     if (subcommand === 'search') {
       searchCount += 1;
@@ -199,6 +202,23 @@ describe('buildDoveadmCommand', () => {
     );
   });
 
+  it('builds the source GUID fetch exactly', () => {
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'fetch', [
+        '-u',
+        'alice@test.local',
+        '--',
+        'guid hdr.message-id',
+        'mailbox',
+        'INBOX',
+        'uid',
+        '5',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' fetch '-u' 'alice@test.local' '--' 'guid hdr.message-id' 'mailbox' 'INBOX' 'uid' '5'",
+    );
+  });
+
   it('builds search exactly', () => {
     expect(
       buildDoveadmCommand('/usr/bin/doveadm', 'search', [
@@ -229,12 +249,11 @@ describe('buildDoveadmCommand', () => {
         'INBOX',
         'uid',
         '5',
-        'header',
-        'Message-ID',
-        MESSAGE_ID,
+        'guid',
+        TEST_GUID,
       ]),
     ).toBe(
-      `LC_ALL=C sudo -n '/usr/bin/doveadm' copy '-u' 'bob@example.com' '--' 'INBOX' 'user' 'alice@test.local' 'mailbox' 'INBOX' 'uid' '5' 'header' 'Message-ID' '${MESSAGE_ID}'`,
+      `LC_ALL=C sudo -n '/usr/bin/doveadm' copy '-u' 'bob@example.com' '--' 'INBOX' 'user' 'alice@test.local' 'mailbox' 'INBOX' 'uid' '5' 'guid' '${TEST_GUID}'`,
     );
   });
 
@@ -280,6 +299,25 @@ describe('buildDoveadmCommand', () => {
     ['NUL', 'a\u0000b'],
   ])('refuses %s in an argument', (_label, value) => {
     expect(() => buildDoveadmCommand('/usr/bin/doveadm', 'fetch', [value])).toThrow();
+  });
+
+  it('refuses an invalid GUID argument', () => {
+    expect(() =>
+      buildDoveadmCommand('/usr/bin/doveadm', 'copy', [
+        '-u',
+        'bob@example.com',
+        '--',
+        'INBOX',
+        'user',
+        'alice@test.local',
+        'mailbox',
+        'INBOX',
+        'uid',
+        '5',
+        'guid',
+        'not a guid',
+      ]),
+    ).toThrow(/GUID/);
   });
 
   it('refuses a Message-ID argument outside the angle-bracket shape', () => {
@@ -377,6 +415,16 @@ describe('doveadm output helpers', () => {
     expect(extractDoveadmMessageId('hdr.message-id: NIL')).toBeNull();
   });
 
+  it('extracts and validates both Dovecot GUID forms', () => {
+    const output = `guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}\n`;
+    expect(extractDoveadmGuid(output)).toBe(TEST_GUID);
+    expect(isUsableDoveadmGuid(TEST_GUID)).toBe(true);
+    expect(isUsableDoveadmGuid('0123456789abcdef0123456789abcdef')).toBe(true);
+    expect(isUsableDoveadmGuid('not a guid')).toBe(false);
+    expect(isUsableDoveadmGuid('bad;guid')).toBe(false);
+    expect(isUsableDoveadmGuid(null)).toBe(false);
+  });
+
   it("parses bare UIDs and doveadm's default guid<TAB>uid output", () => {
     expect(parseDoveadmUids('900\n901\n\nnot-a-uid\n0\n')).toEqual([900, 901]);
     expect(
@@ -448,6 +496,7 @@ describe('MailboxDeliverer doveadm method', () => {
       'fetch',
       'search',
       'copy',
+      'fetch',
       'search',
       'fetch',
       'flags',
@@ -463,11 +512,10 @@ describe('MailboxDeliverer doveadm method', () => {
       'INBOX',
       'uid',
       '5',
-      'header',
-      'Message-ID',
-      MESSAGE_ID,
+      'guid',
+      TEST_GUID,
     ]);
-    expect(calls[6].args).toEqual([
+    expect(calls[7].args).toEqual([
       'remove',
       '-u',
       'bob@example.com',
@@ -663,14 +711,11 @@ describe('MailboxDeliverer doveadm method', () => {
       '-u',
       'alice@test.local',
       '--',
-      'hdr.message-id',
+      'guid hdr.message-id',
       'mailbox',
       'INBOX',
       'uid',
       '5',
-      'header',
-      'Message-ID',
-      MESSAGE_ID,
     ]);
   });
 
@@ -769,7 +814,7 @@ describe('MailboxDeliverer doveadm method', () => {
         if (user !== 'alice@test.local' && uid === 500) {
           messageId = destId;
         }
-        return ok(`hdr.message-id: ${messageId}`);
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${messageId}`);
       }
       if (subcommand === 'search') {
         return ok(calls.some((c) => c.subcommand === 'copy') ? '500\n900' : '500');
@@ -790,7 +835,9 @@ describe('MailboxDeliverer doveadm method', () => {
     const flagged: string[] = [];
     const handler: Handler = (subcommand, args) => {
       if (subcommand === 'mailbox') return ok();
-      if (subcommand === 'fetch') return ok(`hdr.message-id: ${MESSAGE_ID}`);
+      if (subcommand === 'fetch') {
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
       if (subcommand === 'search') {
         return ok(destUids.map((uid) => `guid\t${uid}`).join('\n'));
       }
@@ -810,7 +857,7 @@ describe('MailboxDeliverer doveadm method', () => {
 
     const [first, second] = await Promise.all([
       deliverer.deliver({ ...BASE_ARGS, confirm: true }),
-      deliverer.deliver({ ...BASE_ARGS, confirm: true }),
+      deliverer.deliver({ ...BASE_ARGS, destMailbox: 'inbox', confirm: true }),
     ]);
 
     expect(copies).toHaveLength(1);
@@ -841,7 +888,9 @@ describe('MailboxDeliverer doveadm method', () => {
         if (args[1] === 'alice@test.local' && uid === 6) {
           return fail(255, 'ssh: connection reset by peer');
         }
-        return ok(`hdr.message-id: <supplier-${uid === 900 ? 5 : uid}@example.com>`);
+        return ok(
+          `guid: ${TEST_GUID}\nhdr.message-id: <supplier-${uid === 900 ? 5 : uid}@example.com>`,
+        );
       }
       if (subcommand === 'search') {
         searches += 1;
@@ -867,7 +916,9 @@ describe('MailboxDeliverer doveadm method', () => {
     let searches = 0;
     const { deliverer, calls } = makeDeliverer((subcommand) => {
       if (subcommand === 'mailbox') return ok();
-      if (subcommand === 'fetch') return ok(`hdr.message-id: ${MESSAGE_ID}`);
+      if (subcommand === 'fetch') {
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
       if (subcommand === 'search') {
         searches += 1;
         return searches === 1 ? ok('') : { ...ok(), timedOut: true };
@@ -888,7 +939,9 @@ describe('MailboxDeliverer doveadm method', () => {
     let searches = 0;
     const { deliverer, calls } = makeDeliverer((subcommand) => {
       if (subcommand === 'mailbox') return ok();
-      if (subcommand === 'fetch') return ok(`hdr.message-id: ${MESSAGE_ID}`);
+      if (subcommand === 'fetch') {
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
       if (subcommand === 'search') {
         searches += 1;
         return searches === 1 ? ok('') : ok('900\n901');
@@ -951,6 +1004,144 @@ describe('MailboxDeliverer doveadm method', () => {
 
     expect(r.error_message).not.toContain('/home/test/.ssh/id_ed25519');
     expect(r.error_message).toContain('[identity-file]');
+  });
+
+  it('fails source_changed when the source GUID changes during COPY', async () => {
+    const changedGuid = '1796070332.M327017P2629.000000000000,S=102,W=108';
+    let sourceFetches = 0;
+    const { deliverer, calls } = makeDeliverer((subcommand, args) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'fetch') {
+        if (args[1] === 'alice@test.local') {
+          sourceFetches += 1;
+          const guid = sourceFetches === 1 ? TEST_GUID : changedGuid;
+          return ok(`guid: ${guid}\nhdr.message-id: ${MESSAGE_ID}`);
+        }
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
+      if (subcommand === 'search') return ok('');
+      return ok();
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.SOURCE_CHANGED);
+    expect(calls.some((c) => c.subcommand === 'flags')).toBe(false);
+    expect(auditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails dedup_inconclusive when a candidate cannot be read', async () => {
+    const { deliverer, calls } = makeDeliverer((subcommand, args) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'fetch') {
+        if (args[1] === 'alice@test.local') {
+          return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+        }
+        return fail(1, 'temporary failure reading candidate');
+      }
+      if (subcommand === 'search') return ok('432');
+      return ok();
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.DEDUP_INCONCLUSIVE);
+    expect(calls.some((c) => c.subcommand === 'copy')).toBe(false);
+    expect(auditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails dedup_inconclusive when a candidate fetch throws', async () => {
+    const { runner } = fakeRunner((subcommand, args) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'search') return ok('432');
+      if (subcommand === 'fetch' && args[1] === 'alice@test.local') {
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
+      throw new Error('socket reset during candidate verification');
+    });
+    const deliverer = new MailboxDeliverer(fakeConnections(source), CONFIG, {
+      doveadmRunner: runner,
+      env: {},
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.DEDUP_INCONCLUSIVE);
+    expect(auditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a candidate confirmed gone and proceeds with the copy', async () => {
+    const { deliverer } = makeDeliverer((subcommand, args) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'fetch') {
+        if (args[1] === 'alice@test.local') {
+          return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+        }
+        return ok(''); // candidate disappeared between SEARCH and FETCH
+      }
+      if (subcommand === 'search') {
+        return ok('432');
+      }
+      return ok();
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    // The pre-copy dedup skips the vanished candidate, copies, then post-copy
+    // discovery sees the new UID from the search mock (432) as a new match.
+    expect(r.results[0].status).toBe('copied');
+  });
+
+  it('marks the current item delivery_outcome_unknown when COPY loses its ack', async () => {
+    const { deliverer, calls } = makeDeliverer((subcommand) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'fetch') {
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
+      if (subcommand === 'search') return ok('');
+      if (subcommand === 'copy') {
+        return { ...ok(), timedOut: true };
+      }
+      return ok();
+    });
+
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      emailIds: ['5', '6'],
+      confirm: true,
+    });
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN);
+    expect(r.results.map((entry) => entry.error_kind)).toEqual([
+      ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+      ERROR_KIND.NOT_ATTEMPTED,
+    ]);
+    expect(calls.filter((c) => c.subcommand === 'copy')).toHaveLength(1);
+    expect(auditLog).toHaveBeenCalledTimes(2);
+    expect(auditLog.mock.calls[0][2]).toMatchObject({ status: 'failed' });
+    expect(String(auditLog.mock.calls[0][4])).toContain('outcome is unknown');
+  });
+
+  it('canonicalizes INBOX for the destination lock and server arguments', async () => {
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      sourceMailbox: 'inbox',
+      destMailbox: 'inbox',
+      confirm: true,
+    });
+
+    expect(r.source_mailbox).toBe('INBOX');
+    expect(r.dest_mailbox).toBe('INBOX');
+    expect(calls[0].args).toEqual(['status', '-u', 'bob@example.com', '--', 'messages', 'INBOX']);
+    expect(calls[1].args[5]).toBe('INBOX');
   });
 
   it('audits an invalid email id on a real write', async () => {

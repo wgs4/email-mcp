@@ -27,6 +27,15 @@ check_value() {
   esac
 }
 
+check_guid() {
+  # Dovecot maildir GUIDs include dots, commas and '=', plus the hex form.
+  case "$1" in
+    '' | -* | *[!A-Za-z0-9._,=]*)
+      refuse "invalid message GUID"
+      ;;
+  esac
+}
+
 # Global: no option-shaped argument except the literals this tool sends.
 for arg in "$@"; do
   case "$arg" in
@@ -42,24 +51,15 @@ case "$1" in
     if [ "$#" -eq 9 ] &&
       [ "$2" = "-u" ] &&
       [ "$4" = "--" ] &&
-      [ "$5" = "hdr.message-id" ] &&
       [ "$6" = "mailbox" ] &&
       [ "$8" = "uid" ]; then
+      case "$5" in
+        hdr.message-id | "guid hdr.message-id") ;;
+        *) refuse "unsupported fetch fields" ;;
+      esac
       check_value "$3" "user"
       check_value "$7" "mailbox"
       check_value "$9" "uid"
-    elif [ "$#" -eq 12 ] &&
-      [ "$2" = "-u" ] &&
-      [ "$4" = "--" ] &&
-      [ "$5" = "hdr.message-id" ] &&
-      [ "$6" = "mailbox" ] &&
-      [ "$8" = "uid" ] &&
-      [ "${10}" = "header" ] &&
-      [ "${11}" = "Message-ID" ]; then
-      check_value "$3" "user"
-      check_value "$7" "mailbox"
-      check_value "$9" "uid"
-      check_value "${12}" "Message-ID"
     else
       refuse "unsupported fetch shape"
     fi
@@ -79,20 +79,19 @@ case "$1" in
     fi
     ;;
   copy)
-    if [ "$#" -eq 14 ] &&
+    if [ "$#" -eq 13 ] &&
       [ "$2" = "-u" ] &&
       [ "$4" = "--" ] &&
       [ "$6" = "user" ] &&
       [ "$8" = "mailbox" ] &&
       [ "${10}" = "uid" ] &&
-      [ "${12}" = "header" ] &&
-      [ "${13}" = "Message-ID" ]; then
+      [ "${12}" = "guid" ]; then
       check_value "$3" "destination user"
       check_value "$5" "destination mailbox"
       check_value "$7" "source user"
       check_value "$9" "source mailbox"
       check_value "${11}" "source uid"
-      check_value "${14}" "Message-ID"
+      check_guid "${13}"
     else
       refuse "unsupported copy shape"
     fi

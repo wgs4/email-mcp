@@ -29,6 +29,7 @@
 
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { canonicalMailboxName } from '../safety/validation.js';
 import type { RemoteRunOptions, RemoteRunResult } from '../services/maildir/remote.js';
 import {
   assertSafeArg,
@@ -38,8 +39,11 @@ import {
 } from '../services/maildir/remote.js';
 import type { DoveadmConfig } from '../types/index.js';
 import type { FetchedSource, FetchedSourceMeta } from './cross-account-mover.js';
+import DoveadmTransportError from './doveadm-errors.js';
 import { ERROR_KIND, MoveError, WARNING_KIND } from './error-kinds.js';
 import type { DeliverItemResult } from './mailbox-delivery.js';
+
+export { default as DoveadmTransportError } from './doveadm-errors.js';
 
 /** The closed list of doveadm subcommands this module may run. */
 export const DOVEADM_SUBCOMMANDS = ['fetch', 'search', 'copy', 'flags', 'mailbox'] as const;
@@ -52,6 +56,14 @@ const SSH_HOST_RE = /^[A-Za-z0-9_][A-Za-z0-9._@-]{0,252}$/;
 const DOVEADM_PATH_RE = /^\/[A-Za-z0-9._/-]+$/;
 const MESSAGE_ID_RE = /^<[^<>\s]{1,995}>$/;
 const MESSAGE_ID_EXTRACT_RE = /<[^<>\s]{1,995}>/;
+/**
+ * Dovecot message GUIDs are 128-bit hex on some backends, but maildir emits
+ * its filename-based GUID (hex component plus S/W sizes). Both are immutable
+ * for the lifetime of the message; anything else is refused as a command
+ * argument.
+ */
+const GUID_HEX_RE = /^[0-9a-fA-F]{16,128}$/;
+const GUID_MAILDIR_RE = /^[0-9]{9,12}\.M[0-9]+P[0-9]+\.[0-9a-fA-F]+(?:,S=[0-9]+)?(?:,W=[0-9]+)?$/;
 const STDERR_CAP = 64 * 1024;
 const KILL_GRACE_MS = 2000;
 
@@ -68,6 +80,10 @@ export interface DoveadmRunner {
 
 export function isDoveadmSubcommand(value: string): value is DoveadmSubcommand {
   return (DOVEADM_SUBCOMMANDS as readonly string[]).includes(value);
+}
+
+export function isUsableDoveadmGuid(guid: string | null | undefined): guid is string {
+  return typeof guid === 'string' && (GUID_HEX_RE.test(guid) || GUID_MAILDIR_RE.test(guid));
 }
 
 function assertDoveadmPath(doveadmPath: string): void {
@@ -116,6 +132,15 @@ export function buildDoveadmCommand(
       if (value === undefined || !MESSAGE_ID_RE.test(value)) {
         throw new MaildirRemoteError(
           'Refusing to pass an invalid Message-ID to doveadm.',
+          'unsafe_argument',
+        );
+      }
+    }
+    if (arg === 'guid') {
+      const value = args[index + 1];
+      if (value === undefined || !isUsableDoveadmGuid(value)) {
+        throw new MaildirRemoteError(
+          'Refusing to pass an invalid message GUID to doveadm.',
           'unsafe_argument',
         );
       }
@@ -182,6 +207,13 @@ export function buildDoveadmSshArgs(
 
 export function isUsableMessageId(messageId: string | null | undefined): messageId is string {
   return typeof messageId === 'string' && MESSAGE_ID_RE.test(messageId);
+}
+
+/** Pull the GUID line out of `doveadm fetch 'guid hdr.message-id'` output. */
+export function extractDoveadmGuid(stdout: Buffer | string): string | null {
+  const text = typeof stdout === 'string' ? stdout : stdout.toString('utf-8');
+  const match = /(?:^|\n)guid:[ \t]*([^\r\n]+)/.exec(text);
+  return match ? match[1].trim() : null;
 }
 
 /** Pull `<...>` out of doveadm's `hdr.message-id: <...>` output. */
@@ -354,26 +386,29 @@ export function assertDoveadmTransport(
 ): void {
   const stderr = redactIdentity(result.stderr, identityFile);
   if (isSudoDenial(result)) {
-    throw new MoveError(
+    throw new DoveadmTransportError(
       ERROR_KIND.SUDO_DENIED,
       `${context}: the mail server refused sudo (${firstLine(stderr)}). ` +
         `Add this sudoers rule: itdept ALL=(root) NOPASSWD: ${doveadmPath}`,
     );
   }
   if (result.timedOut) {
-    throw new MoveError(ERROR_KIND.CONNECTION_ERROR, `${context} timed out`);
+    throw new DoveadmTransportError(ERROR_KIND.CONNECTION_ERROR, `${context} timed out`);
   }
   if (result.truncated) {
-    throw new MoveError(
+    throw new DoveadmTransportError(
       ERROR_KIND.CONNECTION_ERROR,
       `${context} produced more than ${String(DOVEADM_MAX_OUTPUT_BYTES)} bytes; refusing a partial result`,
     );
   }
   if (result.exitCode === null) {
-    throw new MoveError(ERROR_KIND.CONNECTION_ERROR, `${context} ended without an exit status`);
+    throw new DoveadmTransportError(
+      ERROR_KIND.CONNECTION_ERROR,
+      `${context} ended without an exit status`,
+    );
   }
   if (result.exitCode === 255) {
-    throw new MoveError(
+    throw new DoveadmTransportError(
       ERROR_KIND.SSH_FAILED,
       `SSH to the mail server failed: ${firstLine(stderr) || 'exit 255'}`,
     );
@@ -401,7 +436,8 @@ async function runDoveadm(
       maxBytes: DOVEADM_MAX_OUTPUT_BYTES,
     });
   } catch (err) {
-    throw toMoveError(err, `doveadm ${subcommand}`, config);
+    const mapped = toMoveError(err, `doveadm ${subcommand}`, config);
+    throw new DoveadmTransportError(mapped.kind, mapped.message);
   }
   assertDoveadmTransport(result, `doveadm ${subcommand}`, config.doveadmPath, config.identityFile);
   return result;
@@ -416,7 +452,7 @@ async function runDoveadm(
 const destinationLocks = new Map<string, Promise<void>>();
 
 export function destinationLockKey(destAddress: string, destMailbox: string): string {
-  return `${destAddress.trim().toLowerCase()}\u0000${destMailbox}`;
+  return `${destAddress.trim().toLowerCase()}\u0000${canonicalMailboxName(destMailbox)}`;
 }
 
 export async function withDestinationLock<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -520,6 +556,10 @@ function fetchMessageIdArgs(user: string, mailbox: string, uid: number): string[
   return ['-u', user, '--', 'hdr.message-id', 'mailbox', mailbox, 'uid', String(uid)];
 }
 
+function fetchGuidArgs(user: string, mailbox: string, uid: number): string[] {
+  return ['-u', user, '--', 'guid hdr.message-id', 'mailbox', mailbox, 'uid', String(uid)];
+}
+
 /** The destination mailbox must exist before anything is copied. */
 async function checkDestMailbox(params: DoveadmDeliveryParams): Promise<void> {
   const result = await runDoveadm(
@@ -570,20 +610,41 @@ async function exactDestinationUids(
   const candidates = parseDoveadmUids(search.stdout);
   return candidates.reduce<Promise<number[]>>(async (accP, uid) => {
     const acc = await accP;
-    const fetched = await runDoveadm(
-      params.runner,
-      params.config,
-      'fetch',
-      fetchMessageIdArgs(params.destAddress, params.destMailbox, uid),
-      params.timeoutMs,
-    );
+    let fetched: RemoteRunResult;
+    try {
+      fetched = await runDoveadm(
+        params.runner,
+        params.config,
+        'fetch',
+        fetchMessageIdArgs(params.destAddress, params.destMailbox, uid),
+        params.timeoutMs,
+      );
+    } catch (err) {
+      if (err instanceof MoveError && err.kind === ERROR_KIND.DEST_USER_NOT_FOUND) {
+        throw err;
+      }
+      // A candidate we cannot read is not proof of "no duplicate": fail closed.
+      throw new MoveError(
+        ERROR_KIND.DEDUP_INCONCLUSIVE,
+        `could not verify destination candidate uid ${uid}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     if (isUnknownDoveadmUser(fetched)) {
       throw destUserMissing(params.destAddress);
     }
     if (fetched.exitCode !== 0) {
+      const stderr = redactIdentity(fetched.stderr, params.config.identityFile);
+      throw new MoveError(
+        ERROR_KIND.DEDUP_INCONCLUSIVE,
+        `could not verify destination candidate uid ${uid}: ${firstLine(stderr) || `exit ${String(fetched.exitCode)}`}`,
+      );
+    }
+    const candidateId = extractDoveadmMessageId(fetched.stdout);
+    if (candidateId === null) {
+      // Exit 0 with no row means the candidate disappeared.
       return acc;
     }
-    if (extractDoveadmMessageId(fetched.stdout) === messageId) {
+    if (candidateId === messageId) {
       acc.push(uid);
     }
     return acc;
@@ -620,19 +681,13 @@ async function deliverOneDoveadm(
   }
   const { messageId } = src;
 
-  // 1. Source check. The query is bound to BOTH the UID and the verified
-  // Message-ID, so a reused UID cannot select replacement mail.
-  const checkArgs = [
-    ...fetchMessageIdArgs(params.sourceUser, params.sourceMailbox, uid),
-    'header',
-    'Message-ID',
-    messageId,
-  ];
+  // 1. Source check. Fetch the immutable Dovecot GUID together with the
+  // Message-ID and verify the latter exactly. COPY is then bound to the GUID.
   const check = await runDoveadm(
     params.runner,
     params.config,
     'fetch',
-    checkArgs,
+    fetchGuidArgs(params.sourceUser, params.sourceMailbox, uid),
     params.timeoutMs,
   );
   if (isUnknownDoveadmUser(check) || check.exitCode !== 0) {
@@ -656,13 +711,33 @@ async function deliverOneDoveadm(
     await params.onResult?.(failed);
     return failed;
   }
+  const sourceGuid = extractDoveadmGuid(check.stdout);
+  if (!isUsableDoveadmGuid(sourceGuid)) {
+    const failed = itemFailed(
+      item,
+      ERROR_KIND.SOURCE_MISMATCH,
+      `doveadm returned no usable GUID for uid ${uid}; refusing an unbound COPY`,
+    );
+    await params.onResult?.(failed);
+    return failed;
+  }
 
   // F4: serialize dedup -> copy -> discovery -> flags per destination.
   return withDestinationLock(
     destinationLockKey(params.destAddress, params.destMailbox),
     async () => {
-      // 2. Exact dedup.
-      const existing = await exactDestinationUids(params, messageId);
+      // 2. Exact dedup. Verification failures are inconclusive, never "no duplicate".
+      let existing: number[];
+      try {
+        existing = await exactDestinationUids(params, messageId);
+      } catch (err) {
+        if (err instanceof MoveError && err.kind === ERROR_KIND.DEDUP_INCONCLUSIVE) {
+          const failed = itemFailed(item, err.kind, err.message);
+          await params.onResult?.(failed);
+          return failed;
+        }
+        throw err;
+      }
       if (existing.length > 0) {
         const duplicate = itemResult(
           item,
@@ -679,28 +754,39 @@ async function deliverOneDoveadm(
         return dry;
       }
 
-      // 3. Copy bound to the verified Message-ID.
-      const copy = await runDoveadm(
-        params.runner,
-        params.config,
-        'copy',
-        [
-          '-u',
-          params.destAddress,
-          '--',
-          params.destMailbox,
-          'user',
-          params.sourceUser,
-          'mailbox',
-          params.sourceMailbox,
-          'uid',
-          String(uid),
-          'header',
-          'Message-ID',
-          messageId,
-        ],
-        params.timeoutMs,
-      );
+      // 3. Copy bound to the verified GUID. A reused UID with replacement mail
+      // cannot match this GUID, so the predicate copies nothing.
+      let copy: RemoteRunResult;
+      try {
+        copy = await runDoveadm(
+          params.runner,
+          params.config,
+          'copy',
+          [
+            '-u',
+            params.destAddress,
+            '--',
+            params.destMailbox,
+            'user',
+            params.sourceUser,
+            'mailbox',
+            params.sourceMailbox,
+            'uid',
+            String(uid),
+            'guid',
+            sourceGuid,
+          ],
+          params.timeoutMs,
+        );
+      } catch (err) {
+        if (err instanceof DoveadmTransportError && err.kind !== ERROR_KIND.SUDO_DENIED) {
+          throw new MoveError(
+            ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+            `COPY may have been sent but its outcome is unknown: ${err.message}`,
+          );
+        }
+        throw err;
+      }
       if (isUnknownDoveadmUser(copy)) {
         throw destUserMissing(params.destAddress);
       }
@@ -715,7 +801,47 @@ async function deliverOneDoveadm(
         return failed;
       }
 
-      // 4. The copy landed. Audit it now, before discovery/flags can fail.
+      // 3a. Re-read the source identity. If the UID was reused for different
+      // mail while COPY ran, the copy predicate matches nothing and this
+      // reports source_changed instead of a false success.
+      let recheck: RemoteRunResult;
+      try {
+        recheck = await runDoveadm(
+          params.runner,
+          params.config,
+          'fetch',
+          fetchGuidArgs(params.sourceUser, params.sourceMailbox, uid),
+          params.timeoutMs,
+        );
+      } catch (err) {
+        if (err instanceof DoveadmTransportError && err.kind !== ERROR_KIND.SUDO_DENIED) {
+          throw new MoveError(
+            ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+            `COPY was acknowledged but the source identity could not be re-verified: ${err.message}`,
+          );
+        }
+        throw err;
+      }
+      const recheckGuid = extractDoveadmGuid(recheck.stdout);
+      const recheckMessageId = extractDoveadmMessageId(recheck.stdout);
+      if (
+        isUnknownDoveadmUser(recheck) ||
+        recheck.exitCode !== 0 ||
+        recheckGuid !== sourceGuid ||
+        recheckMessageId !== messageId
+      ) {
+        const failed = itemFailed(
+          item,
+          ERROR_KIND.SOURCE_CHANGED,
+          `source message changed during COPY (guid ${sourceGuid} -> ${recheckGuid ?? '(none)'}); ` +
+            'the GUID-bound copy selected nothing',
+        );
+        await params.onResult?.(failed);
+        return failed;
+      }
+
+      // 4. The copy landed and the source identity is unchanged. Audit it now,
+      // before discovery/flags can fail.
       const provisional = itemResult(item, 'copied', null, []);
       await params.onResult?.(provisional);
 
@@ -820,7 +946,10 @@ export async function deliverWithDoveadm(
     } catch (err) {
       callError =
         err instanceof MoveError ? err : toMoveError(err, 'doveadm delivery', params.config);
-      const failed = notAttempted(item);
+      const failed =
+        callError.kind === ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN
+          ? itemFailed(item, callError.kind, callError.message)
+          : notAttempted(item);
       await params.onResult?.(failed);
       acc.push(failed);
     }

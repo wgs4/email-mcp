@@ -36,7 +36,7 @@ import { ImapFlow as ImapFlowClient } from 'imapflow';
 import type ConnectionManager from '../connections/manager.js';
 import { redactSecrets } from '../connections/manager.js';
 import audit from '../safety/audit.js';
-import { sanitizeMailboxName } from '../safety/validation.js';
+import { canonicalMailboxName, sanitizeMailboxName } from '../safety/validation.js';
 import type { SearchParams } from '../services/search-criteria.js';
 import { buildSearchCriteria } from '../services/search-criteria.js';
 import type {
@@ -363,13 +363,29 @@ async function exactImapUids(
 ): Promise<number[]> {
   return candidates.reduce<Promise<number[]>>(async (accP, uid) => {
     const acc = await accP;
+    let msg: Awaited<ReturnType<ImapFlow['fetchOne']>>;
     try {
-      const msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
-      if (msg && msg.envelope?.messageId === messageId) {
-        acc.push(uid);
-      }
-    } catch {
-      // A candidate that cannot be read cannot be proven to be an exact match.
+      msg = await client.fetchOne(String(uid), { uid: true, envelope: true }, { uid: true });
+    } catch (err) {
+      // Fail closed: an unreadable candidate is not proof of "no duplicate".
+      throw new MoveError(
+        ERROR_KIND.DEDUP_INCONCLUSIVE,
+        `could not verify destination candidate uid ${uid}: ${errorText(err)}`,
+      );
+    }
+    if (!msg) {
+      // The candidate disappeared between SEARCH and FETCH.
+      return acc;
+    }
+    const candidateId = msg.envelope?.messageId;
+    if (typeof candidateId !== 'string' || candidateId.length === 0) {
+      throw new MoveError(
+        ERROR_KIND.DEDUP_INCONCLUSIVE,
+        `destination candidate uid ${uid} has no readable Message-ID`,
+      );
+    }
+    if (candidateId === messageId) {
+      acc.push(uid);
     }
     return acc;
   }, Promise.resolve([]));
@@ -393,7 +409,7 @@ function sanitizeDeliveryMailbox(
       message: `mailbox "${cleaned}" must not start with "-"`,
     };
   }
-  return { ok: true, name: cleaned };
+  return { ok: true, name: canonicalMailboxName(cleaned) };
 }
 
 /** One audit line per message on a real write. Never subject/body/password. */
@@ -604,7 +620,12 @@ async function deliverOne(
         try {
           appended = await client.append(destMailbox, raw, flags, src.internalDate);
         } catch (err) {
-          throw classifyImapError(err, ERROR_KIND.APPEND_FAILED);
+          // APPEND may have reached the server before the transport died. The
+          // outcome is unknown, not "not attempted".
+          throw new MoveError(
+            ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+            `APPEND may have been sent but its outcome is unknown: ${errorText(err)}`,
+          );
         }
         if (!appended || typeof appended.uid !== 'number') {
           throw new MoveError(
@@ -619,6 +640,9 @@ async function deliverOne(
     destUid = outcome.destUid;
   } catch (err) {
     const mapped = classifyImapError(err, ERROR_KIND.APPEND_FAILED);
+    if (mapped.kind === ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN) {
+      throw mapped;
+    }
     status = 'failed';
     errorKind = mapped.kind;
     errorMessage = redact(mapped.message, password);
@@ -1033,9 +1057,17 @@ export class MailboxDeliverer {
           } catch (err) {
             batchError.error =
               err instanceof MoveError ? err : classifyImapError(err, ERROR_KIND.CONNECTION_ERROR);
-            const skipped = notAttemptedItem(item);
-            if (args.confirm) await auditWrite(args, destMailbox, skipped, password);
-            acc.push(skipped);
+            const failed =
+              batchError.error.kind === ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN
+                ? failedItem(
+                    item.uid,
+                    batchError.error.kind,
+                    batchError.error.message,
+                    item.src ?? undefined,
+                  )
+                : notAttemptedItem(item);
+            if (args.confirm) await auditWrite(args, destMailbox, failed, password);
+            acc.push(failed);
           }
           return acc;
         }, Promise.resolve([]));

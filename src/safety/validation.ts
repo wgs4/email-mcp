@@ -17,6 +17,12 @@ export function sanitizeMailboxName(name: string): string {
   return trimmed;
 }
 
+/** IMAP treats the root INBOX name case-insensitively; everything else keeps its case. */
+export function canonicalMailboxName(name: string): string {
+  const trimmed = name.trim();
+  return trimmed.toLowerCase() === 'inbox' ? 'INBOX' : trimmed;
+}
+
 /**
  * Strip control characters from an IMAP search query.
  * Removes ASCII 0-31 except tab (0x09) and newline (0x0A).
