@@ -1043,7 +1043,7 @@ Privacy, the sudo rule, limits and performance are in **[docs/maildir-search.md]
 
 | Tool | Description |
 |------|-------------|
-| `send_email` | Send a new email (plain text or HTML, CC/BCC) |
+| `send_email` | Send a new email (plain text or HTML, CC/BCC, attachments). Optional threading via `inReplyTo` / `references`, or `replyToEmailId` (+ `replyToMailbox`, default INBOX) to set In-Reply-To and References. Subject is left unchanged. |
 | `reply_email` | Reply with proper threading (In-Reply-To, References) |
 | `forward_email` | Forward with original content quoted |
 | `save_draft` | Save an email draft to the Drafts folder |
