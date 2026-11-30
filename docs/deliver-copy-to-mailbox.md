@@ -9,7 +9,7 @@ its flags and its INTERNALDATE.
 > **Root-equivalent warning.** `itdept ALL=(root) NOPASSWD: /usr/bin/doveadm` is **equivalent to root**
 > on the mail server for anyone who holds `itdept`'s SSH key. `doveadm` accepts `-c` and `-o`, which
 > can load code as root; the rule is not a sandbox. Keep the key at least as safe as the root
-> password, and see [Optional hardening](#35-optional-hardening-recommended).
+> password, and see [Optional hardening](#33-optional-hardening-recommended).
 
 An optional master-user IMAP method (`method: "imap_master"`) remains available for servers where
 `doveadm` over SSH is not set up. It is off unless configured and nothing in the primary path depends
@@ -165,7 +165,15 @@ It must print:
 /etc/sudoers.d/email-mcp-doveadm: parsed OK
 ```
 
-Test the rule without a password prompt:
+Before relying on the tool, accept the SSH host key once **from the machine that runs
+`email-mcp`**. The tool uses `BatchMode=yes`, which never prompts; an unknown host key is reported as
+`ssh_failed`:
+
+```bash
+ssh -p 23500 itdept@<server> true
+```
+
+Test the rule without a password prompt on the server:
 
 ```bash
 sudo -n /usr/bin/doveadm user '*' | head -3
@@ -177,12 +185,16 @@ required`, the rule is missing, the path is different, or the file mode is wrong
 ### 3.3 Optional hardening (recommended)
 
 Replace the raw rule with a root-owned wrapper that accepts only the five subcommand shapes this
-tool builds and refuses every other option. Ship the wrapper from this repo at
-`scripts/email-mcp-doveadm-wrapper.sh`.
+tool builds. The wrapper hard-codes `/usr/bin/doveadm`, so `which doveadm` must still print exactly
+that path (section 3.1). It refuses every option except `-u`/`--` in the expected positions, and it
+refuses wildcard users/mailboxes and non-numeric UIDs.
+
+Copy it from the machine that runs `email-mcp` — do not assume the repo exists on the mail server:
 
 ```bash
-sudo install -o root -g root -m 0755 \
-  scripts/email-mcp-doveadm-wrapper.sh /usr/local/sbin/email-mcp-doveadm
+scp -P 23500 scripts/email-mcp-doveadm-wrapper.sh itdept@<server>:/tmp/email-mcp-doveadm
+# then, as root / the mail admin on the server:
+sudo install -o root -g root -m 0755 /tmp/email-mcp-doveadm /usr/local/sbin/email-mcp-doveadm
 ```
 
 Then use this sudoers line instead of the raw one:
@@ -198,9 +210,27 @@ and set:
 doveadm_path = "/usr/local/sbin/email-mcp-doveadm"
 ```
 
-The wrapper rejects `-c`, `-o` and every other option-shaped argument outside the exact shapes the
-tool sends. It does not make `doveadm` itself safe for arbitrary input; it restricts what the SSH
-account can ask sudo to run. Validate it with `visudo -cf` exactly as above.
+**Optional domain allowlist.** If `/etc/email-mcp-doveadm.domains` exists (root-owned, one domain
+per line), the wrapper requires every `-u` and `user` value to be `local@domain` with a domain in
+that file. Without the file, the wrapper accepts any non-wildcard user.
+
+```bash
+# on the mail server, as root / the mail admin
+sudo tee /etc/email-mcp-doveadm.domains >/dev/null <<'EOF'
+wgsusa.com
+allpedal.com
+warehousespeakers.com
+EOF
+sudo chown root:root /etc/email-mcp-doveadm.domains
+sudo chmod 0644 /etc/email-mcp-doveadm.domains
+```
+
+**What the wrapper does and does not fix.** It removes the raw rule's root-equivalence (`-c`/`-o`,
+shells, other doveadm subcommands). It does **not** reduce the wrapper's own subcommands to the
+caller's own mail: the SSH account can still read, copy and flag mail of **every user it accepts**.
+Pin domains with the allowlist file and protect `itdept`'s SSH key as carefully as the root password.
+The wrapper cannot make `doveadm` safe for arbitrary input; it restricts what the SSH account can
+ask sudo to run. Validate the sudoers file with `visudo -cf` exactly as above.
 
 ### 3.4 What the rule allows
 
@@ -231,8 +261,9 @@ Removing the rule does not touch any mail. It only removes the delivery path.
    retained for the COPY. A mismatch or empty result is a per-item `source_mismatch`, usually because
    the source account is not on this server or `source_users` is wrong. A missing/invalid GUID is
    refused rather than falling back to a weaker UID-only copy. GUIDs are validated before use:
-   pure hex (mdbox/other backends) or Dovecot's maildir GUID syntax (hex component plus `S=`/`W=`
-   sizes); anything else is refused.
+   pure hex (mdbox/other backends) or the maildir form with its timestamp/pid/hostname plus `S=`/`W=`
+   sizes (hostnames such as `mail`, `wgs-mail01`, `mail.example.com` are all accepted); anything
+   outside the conservative GUID character set is refused.
 3. **Destination check:** `doveadm mailbox status -u '<dest>' messages '<destMailbox>'`.
    - exit 67 / "User doesn't exist" → `dest_user_not_found` (call-level);
    - any other non-zero exit (for example 68 / "Mailbox doesn't exist") →
@@ -248,19 +279,24 @@ Removing the rule does not touch any mail. It only removes the delivery path.
    `doveadm copy -u '<dest>' '<destMailbox>' user '<srcUser>' mailbox '<srcMailbox>' uid '<uid>'
    guid '<guid>'`. The copy predicate is bound to the verified GUID, not the searchable Message-ID, so
    a reused UID cannot copy replacement mail. Dovecot keeps the raw bytes, flags and INTERNALDATE.
-5a. **Verify the source did not change:** re-read `guid hdr.message-id` by UID and compare both with
-   the values used for COPY. A changed GUID/Message-ID is an item failure `source_changed`; the
-   GUID-bound copy selected nothing.
-6. **Find the new UID:** repeat the exact search from step 4 and subtract the pre-copy set. Exactly one
-   new UID is required. Zero or multiple new UIDs produce the item warning `dest_uid_ambiguous` and the
-   tool does not touch the flags of an ambiguous UID.
+5a. **Decide from the destination.** Re-read the source `guid hdr.message-id` as an explanation, then
+   repeat the exact search from step 4 and subtract the pre-copy set:
+   - exactly one new UID → `copied`; remove `\Seen` (and `\Deleted` when present);
+   - zero new UIDs → `failed`: `source_changed` if the source re-check differs, otherwise
+     `copy_selected_nothing`;
+   - more than one new UID → `copied` with the warning `dest_uid_ambiguous`, flags untouched.
+   The audit line is written after this decision. A changed/expired source only explains a zero; it
+   does not turn a real one-UID destination result into a failure.
+6. **Audit:** write the per-message audit line once the destination decision is known. A transport
+   failure before the decision is `delivery_outcome_unknown`; a failure after it is a flag warning.
 7. **Unread (confirm, `markUnread`):** `doveadm flags remove -u '<dest>' '\Seen' mailbox
    '<destMailbox>' uid '<destUid>'`. `\Deleted` is removed too. With `markUnread: false`, the copied
    flags are left alone. A flag failure is the warning `unread_flag_failed`, not a lost copy.
 
-Dovecot treats the root mailbox name `INBOX` case-insensitively. The tool canonicalizes any spelling
-of `INBOX` to `INBOX` before using it in the destination mutex key and in every command; other mailbox
-names keep their case.
+Dovecot treats the root mailbox name `INBOX` case-insensitively. The tool canonicalizes bare `INBOX`
+and the **leading** `INBOX` component of `inbox/Sub` or `inbox.Sub` before using it in the destination
+mutex key and in every command; a non-leading `INBOX` component and all other mailbox names keep their
+case.
 
 
 Every remote argument is single-quoted; arguments containing NUL, CR or LF are refused, as are
@@ -270,7 +306,8 @@ tool will run are `fetch`, `search`, `copy`, `flags` and `mailbox`. Only the SSH
 commands; no message bytes travel over it in this version.
 
 A per-destination in-process mutex serializes dedup → copy → discovery → flags, so two concurrent
-calls to the same mailbox cannot both copy the same message. A transport failure mid-batch returns the
+calls to the same mailbox cannot both copy the same message. The lock is per **process**: two separate
+`email-mcp` processes do not coordinate with each other. A transport failure mid-batch returns the
 results and audit lines gathered so far plus the call-level `error_kind`. If the failure happened
 during or after COPY/APPEND was sent, the current item is `failed` with `delivery_outcome_unknown`
 (its audit line says the outcome is unknown); only untouched trailing items are `failed` with
@@ -294,6 +331,7 @@ issues no `copy` or `flags` commands.
 | `source_user_invalid` | A doveadm user value starts with `-`. | Fix the configured login name. |
 | `dedup_inconclusive` | A HEADER candidate could not be read, so "no duplicate" is unproven. | Nothing was written; retry once the server is reachable. |
 | `delivery_outcome_unknown` | COPY/APPEND may have reached the server but no exit status was received. | **Run a dry run.** It reports `already_present` if the copy landed; do not blindly retry confirm. |
+| `copy_selected_nothing` | COPY exited 0, the source identity is unchanged, and the destination diff found no new exact message. | Check the destination and retry confirm; the copy did not land. |
 | `not_attempted` | The item was not processed because an earlier transport failure aborted the batch. | Retry after the transport problem is fixed. |
 | `no_message_id` | The source message has no usable Message-ID. | Use a message with a valid Message-ID (doveadm cannot dedup or discover it). |
 | `dest_mailbox_not_found` | The destination mailbox does not exist (doveadm exit 68). | Create it or choose an existing mailbox. |
@@ -484,7 +522,7 @@ fails the copy.
 
 - **The doveadm rule is root-equivalent.** It lets `itdept` run any `doveadm` command as root, and
   `doveadm -c`/`-o` can load code as root. It can read or change every mailbox on the server. Use the
-  optional wrapper from section 3.5 if you need a tighter sudo surface. Protect the SSH private key;
+  optional wrapper from section 3.3 if you need a tighter sudo surface. Protect the SSH private key;
   use key-only login and no password.
 - **The optional master user is also server-wide.** Its password authenticates as any user on the
   server. Keep it in a mode-600 file or the environment, use a dedicated account, and rotate it.
