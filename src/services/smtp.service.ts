@@ -132,6 +132,10 @@ export default class SmtpService {
       bcc?: string[];
       html?: boolean;
       attachments?: ResolvedAttachment[];
+      /** Already-normalized Message-ID (`<local@domain>`). Omitted when unthreaded. */
+      inReplyTo?: string;
+      /** Already-normalized Message-IDs, oldest first. Omitted when unthreaded. */
+      references?: string[];
     },
   ): Promise<SendResult> {
     this.checkRateLimit(accountName);
@@ -153,6 +157,11 @@ export default class SmtpService {
       to: toAddrs.join(', '),
       cc: ccAddrs.length > 0 ? ccAddrs.join(', ') : undefined,
       subject: options.subject,
+      // Omit both keys when unset so an unthreaded send keeps today's shape
+      // (no In-Reply-To header, no References header). The same raw bytes are
+      // what SMTP transmits and what is appended to Sent.
+      ...(options.inReplyTo ? { inReplyTo: options.inReplyTo } : {}),
+      ...(options.references?.length ? { references: options.references.join(' ') } : {}),
       ...(options.html ? { html: options.body } : { text: options.body }),
       ...(options.attachments?.length ? { attachments: options.attachments } : {}),
     };

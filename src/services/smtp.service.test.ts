@@ -319,6 +319,39 @@ describe('SmtpService', () => {
       expect(appendedStr).not.toMatch(/^Bcc:/im);
       expect(appendedStr).not.toContain('secret@example.com');
     });
+
+    it('omits In-Reply-To and References when the send is not threaded', async () => {
+      await service.sendEmail('test', {
+        to: ['recipient@example.com'],
+        subject: 'Hello',
+        body: 'World',
+      });
+
+      const rawStr = (transport.sendMail.mock.calls[0][0].raw as Buffer).toString('utf-8');
+      expect(rawStr).not.toMatch(/^In-Reply-To:/im);
+      expect(rawStr).not.toMatch(/^References:/im);
+    });
+
+    it('writes threading headers into the same raw bytes sent and stored', async () => {
+      await service.sendEmail('test', {
+        to: ['recipient@example.com'],
+        subject: 'Hello',
+        body: 'World',
+        inReplyTo: '<parent@host>',
+        references: ['<older@host>', '<parent@host>'],
+      });
+
+      const call = transport.sendMail.mock.calls[0][0];
+      const rawStr = (call.raw as Buffer).toString('utf-8');
+      // Subject is the caller's, not a "Re:" rewrite.
+      expect(rawStr).toContain('Subject: Hello');
+      expect(rawStr).not.toContain('Subject: Re:');
+      expect(rawStr).toContain('In-Reply-To: <parent@host>');
+      expect(rawStr).toContain('References: <older@host> <parent@host>');
+
+      const [[, appended]] = vi.mocked(imapService.appendToSent).mock.calls;
+      expect((appended as Buffer).equals(call.raw as Buffer)).toBe(true);
+    });
   });
 
   describe('replyToEmail', () => {

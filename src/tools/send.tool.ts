@@ -9,6 +9,7 @@ import { validateInputLength } from '../safety/validation.js';
 
 import type ImapService from '../services/imap.service.js';
 import type SmtpService from '../services/smtp.service.js';
+import { buildThreadHeaders, threadHeadersFromOriginal } from '../services/threading.js';
 import { adaptAttachmentInput, attachmentInputSchema } from './attachment-input.js';
 
 export default function registerSendTools(
@@ -22,7 +23,9 @@ export default function registerSendTools(
   server.tool(
     'send_email',
     'Send a new email. Supports plain text or HTML body, CC, BCC, and attachments ' +
-      '(from a local path, inline base64 bytes, or a reference to an attachment on an existing message).',
+      '(from a local path, inline base64 bytes, or a reference to an attachment on an existing message). ' +
+      'To join an existing conversation, pass inReplyTo and/or references, or replyToEmailId ' +
+      '(the server loads that message and sets In-Reply-To and References). The subject is not changed.',
     {
       account: z.string().describe('Account name from list_accounts'),
       to: z.array(z.string().email()).min(1).describe('Recipient email addresses'),
@@ -42,12 +45,65 @@ export default function registerSendTools(
             'without round-tripping bytes through this MCP. Strict failure: if any attachment cannot ' +
             'be resolved, the email is NOT sent.',
         ),
+      inReplyTo: z
+        .string()
+        .optional()
+        .describe(
+          'Message-ID of the message being answered. Angle brackets optional ' +
+            '(abc@host and <abc@host> are the same). Sets In-Reply-To and, when references ' +
+            'is omitted, References. Do not combine with replyToEmailId.',
+        ),
+      references: z
+        .array(z.string())
+        .optional()
+        .describe(
+          'Message-IDs for the References header, oldest first. Angle brackets optional. ' +
+            'Duplicates are removed (case-sensitive, first wins). When inReplyTo is omitted, ' +
+            'In-Reply-To is the last entry. Max 100. Do not combine with replyToEmailId.',
+        ),
+      replyToEmailId: z
+        .string()
+        .optional()
+        .describe(
+          'Email ID (from list_emails or get_email) to thread onto. The server loads that ' +
+            'message and sets In-Reply-To and References from it. Recipients still come from ' +
+            'to/cc/bcc. Do not combine with inReplyTo or references.',
+        ),
+      replyToMailbox: z
+        .string()
+        .default('INBOX')
+        .describe('Mailbox of replyToEmailId (default INBOX)'),
     },
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async (params) => {
+      let thread: { inReplyTo?: string; references?: string[] } = {};
       try {
         validateInputLength(params.subject, 998, 'Subject');
         validateInputLength(params.body, 5_000_000, 'Body');
+
+        // Threading is resolved and validated BEFORE attachments and SMTP.
+        // A bad Message-ID, a blank replyToEmailId, a missing original id, or
+        // mixing replyToEmailId with explicit headers throws here, so nothing
+        // is sent. Presence is `!== undefined`: "" is supplied, not omitted.
+        if (params.replyToEmailId !== undefined) {
+          if (params.replyToEmailId.trim() === '') {
+            throw new Error('replyToEmailId must not be empty');
+          }
+          if (params.inReplyTo !== undefined || params.references !== undefined) {
+            throw new Error('use either replyToEmailId or inReplyTo/references, not both');
+          }
+          const original = await imapService.getEmail(
+            params.account,
+            params.replyToEmailId,
+            params.replyToMailbox,
+          );
+          thread = threadHeadersFromOriginal(original);
+        } else if (params.inReplyTo !== undefined || params.references !== undefined) {
+          thread = buildThreadHeaders({
+            inReplyTo: params.inReplyTo,
+            references: params.references,
+          });
+        }
 
         // Resolve attachments BEFORE sending — strict failure means a bad
         // attachment aborts the whole send rather than mailing a partial.
@@ -60,8 +116,15 @@ export default function registerSendTools(
             : undefined;
 
         const result = await smtpService.sendEmail(params.account, {
-          ...params,
+          to: params.to,
+          subject: params.subject,
+          body: params.body,
+          cc: params.cc,
+          bcc: params.bcc,
+          html: params.html,
           attachments: resolvedAttachments,
+          inReplyTo: thread.inReplyTo,
+          references: thread.references,
         });
         await audit.log(
           'send_email',
@@ -70,14 +133,16 @@ export default function registerSendTools(
             to: params.to,
             subject: params.subject,
             attachmentCount: params.attachments?.length ?? 0,
+            ...(thread.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
           },
           'ok',
         );
+        const threadLine = thread.inReplyTo ? `\nIn-Reply-To: ${thread.inReplyTo}` : '';
         return {
           content: [
             {
               type: 'text' as const,
-              text: `✅ Email sent successfully!\nTo: ${params.to.join(', ')}\nSubject: ${params.subject}\nMessage-ID: ${result.messageId}`,
+              text: `✅ Email sent successfully!\nTo: ${params.to.join(', ')}\nSubject: ${params.subject}\nMessage-ID: ${result.messageId}${threadLine}`,
             },
           ],
         };
@@ -86,7 +151,11 @@ export default function registerSendTools(
         await audit.log(
           'send_email',
           params.account,
-          { to: params.to, subject: params.subject },
+          {
+            to: params.to,
+            subject: params.subject,
+            ...(thread.inReplyTo ? { inReplyTo: thread.inReplyTo } : {}),
+          },
           'error',
           errMsg,
         );
