@@ -400,11 +400,16 @@ async function deliverOne(
 ): Promise<DeliverItemResult> {
   const { uid, src, error } = item;
   if (!src) {
-    return failedItem(
+    const failed = failedItem(
       uid,
       error?.kind ?? ERROR_KIND.SOURCE_NOT_FOUND,
       redact(error?.message ?? '', password),
     );
+    // A real-write call audits every message it attempted, failed fetches too.
+    if (args.confirm) {
+      await auditWrite(args, destMailbox, failed, password);
+    }
+    return failed;
   }
 
   const warnings: MoveWarning[] = [];

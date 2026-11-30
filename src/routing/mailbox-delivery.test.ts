@@ -538,6 +538,8 @@ describe('MailboxDeliverer', () => {
     expect(r.results[0].error_kind).toBe(ERROR_KIND.SOURCE_NOT_FOUND);
     expect(r.results[1].status).toBe('copied');
     expect(master.append).toHaveBeenCalledTimes(1);
+    // Both attempted messages are audited on a real write, failures included.
+    expect(auditLog).toHaveBeenCalledTimes(2);
   });
 
   it('maps a missing destination mailbox to dest_mailbox_not_found, no APPEND', async () => {
