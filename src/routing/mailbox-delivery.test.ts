@@ -543,8 +543,12 @@ describe('MailboxDeliverer', () => {
   });
 
   it('maps a missing destination mailbox to dest_mailbox_not_found, no APPEND', async () => {
+    // imapflow puts the Dovecot answer on responseText; message is only
+    // "Command failed". This is the shape that reaches us against a real server.
     master.getMailboxLock.mockRejectedValue(
-      new Error('NO [NONEXISTENT] Mailbox does not exist: INBOX.Archive'),
+      Object.assign(new Error('Command failed'), {
+        responseText: 'NO [NONEXISTENT] Mailbox does not exist: INBOX.Archive',
+      }),
     );
 
     const r = await deliverer.deliver({

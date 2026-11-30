@@ -111,7 +111,23 @@ const CONNECTION_ERROR_RE =
   /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|EPIPE|socket|network/i;
 
 function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  if (!(err instanceof Error)) {
+    return String(err);
+  }
+  // imapflow's IMAP-level failures carry the useful server text on
+  // `responseText` and only "Command failed" in `message`; without this the
+  // Dovecot `NO [NONEXISTENT]` answer is indistinguishable from a broken
+  // connection. Keep both so classification and the returned message are
+  // accurate.
+  const { responseText } = err as Error & { responseText?: unknown };
+  if (
+    typeof responseText === 'string' &&
+    responseText.length > 0 &&
+    !err.message.includes(responseText)
+  ) {
+    return `${err.message}: ${responseText}`;
+  }
+  return err.message;
 }
 
 function redact(message: string, password: string | undefined): string {
