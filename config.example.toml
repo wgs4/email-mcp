@@ -139,26 +139,38 @@ tls = true
 # concurrency = 3
 
 # ============================================================
-# DOVECOT MASTER-USER DELIVERY (optional, OFF by default)
-# Copies messages into any mailbox on the same Dovecot server using a
-# dedicated master-user login, without the recipient's password. The master
-# password can read and write EVERY mailbox on the server, so keep it in a
-# mode-600 file (or EMAIL_MCP_MASTER_PASSWORD) and read
-# docs/deliver-copy-to-mailbox.md before enabling this.
+# MAILBOX DELIVERY (deliver_copy_to_mailbox, OFF by default)
+# Copies messages from a configured account into any mailbox on the same
+# Dovecot server. The default method runs doveadm over SSH, allowed by the
+# narrow sudoers rule documented in docs/deliver-copy-to-mailbox.md. An
+# optional master-user IMAP method is also shown at the bottom.
 # ============================================================
 
-# [master_user]
-# enabled = false                       # tool is registered only when true
-# username = "mcp-deliver"              # Dovecot master user name
-# password_file = "~/.config/email-mcp/master-user.pass"  # first line, trimmed
-# # Env EMAIL_MCP_MASTER_PASSWORD overrides password_file.
-# separator = "*"                       # Dovecot auth_master_user_separator
+# [mailbox_delivery]
 # allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # REQUIRED, non-empty
 # max_messages = 50                     # cap per call (1..500)
+# default_method = "doveadm"            # "doveadm" | "imap_master"
 #
-# # Optional: IMAP server for the master login. When absent, use the SOURCE
-# # account's [accounts.imap].
-# [master_user.imap]
+# [mailbox_delivery.doveadm]
+# enabled = true
+# ssh_host = "mailserver"               # ssh_config alias or user@host
+# ssh_port = 23500                      # optional; omit to use ssh_config / 22
+# doveadm_path = "/usr/bin/doveadm"     # must be absolute, must match the sudoers rule
+# connect_timeout_seconds = 10
+# command_timeout_seconds = 60
+# # Optional: identity file for the SSH login. The loader expands "~".
+# # identity_file = "~/.ssh/id_ed25519"
+# # Dovecot login name of each SOURCE account, when it differs from the account's username.
+# # source_users = { "wgs-usa" = "owner@example.com" }
+#
+# # Optional second method. Off unless enabled.
+# [mailbox_delivery.master_user]
+# enabled = false
+# username = "mcp-deliver"
+# password_file = "~/.config/email-mcp/master-user.pass"  # first line, trimmed
+# Env EMAIL_MCP_MASTER_PASSWORD overrides password_file.
+# separator = "*"                       # Dovecot auth_master_user_separator
+# [mailbox_delivery.master_user.imap]
 # host = "mail.example.com"
 # port = 993
 # tls = true
