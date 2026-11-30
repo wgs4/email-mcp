@@ -100,9 +100,12 @@ export default function registerAllTools(
     registerDraftTools(server, imapService, smtpService);
     registerCrossAccountMoveTool(server, connections, config);
     registerCrossAccountCopyTool(server, connections, config);
-    // Master-user delivery can write into ANY allowlisted mailbox, so it is
-    // additionally gated on [master_user] enabled = true.
-    if (config.masterUser?.enabled) {
+    // Mailbox delivery can write into ANY allowlisted mailbox, so it is
+    // additionally gated on at least one [mailbox_delivery] method being enabled.
+    if (
+      config.mailboxDelivery?.doveadm?.enabled === true ||
+      config.mailboxDelivery?.masterUser?.enabled === true
+    ) {
       registerDeliverCopyTool(server, connections, config);
     }
     registerFolderTools(server, imapService);

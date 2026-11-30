@@ -2,13 +2,15 @@
  * MailboxDeliverer — `deliver_copy_to_mailbox`.
  *
  * Copies one or more messages from a configured account into ANY mailbox on
- * the same Dovecot server through a master-user IMAP login:
+ * the same Dovecot server. Two methods, selected per call:
  *
- *   auth.user = "<destAddress><separator><master username>"
+ *   - doveadm over SSH (PRIMARY, doveadm-delivery.ts): Dovecot performs a
+ *     server-side copy; raw bytes, flags and INTERNALDATE are kept and no
+ *     target-user password exists to leak.
+ *   - master-user IMAP login (OPTIONAL): log in as
+ *     "<destAddress><separator><master username>" and APPEND the raw RFC822.
  *
- * The session then acts as `<destAddress>` without ever needing that user's
- * password. Raw RFC822 is APPENDed byte-for-byte with the source INTERNALDATE,
- * so the copy looks natively delivered instead of forwarded.
+ * Both share the read-only IMAP source FETCH and the per-message result shape.
  *
  * Safety posture:
  *  - The source is opened read-only and never written to.
@@ -37,11 +39,20 @@ import audit from '../safety/audit.js';
 import { sanitizeMailboxName } from '../safety/validation.js';
 import type { SearchParams } from '../services/search-criteria.js';
 import { buildSearchCriteria } from '../services/search-criteria.js';
-import type { MasterUserConfig } from '../types/index.js';
+import type {
+  AccountConfig,
+  DeliveryMethod,
+  MailboxDeliveryConfig,
+  MasterUserConfig,
+} from '../types/index.js';
 import type { FetchedSource } from './cross-account-mover.js';
 import { fetchSourceMessage } from './cross-account-mover.js';
+import type { DoveadmRunner } from './doveadm-delivery.js';
+import { deliverWithDoveadm, SshDoveadmRunner } from './doveadm-delivery.js';
 import type { ErrorKind, MoveWarning } from './error-kinds.js';
 import { ERROR_KIND, MoveError, WARNING_KIND } from './error-kinds.js';
+
+export type { DoveadmRunner, DoveadmSubcommand } from './doveadm-delivery.js';
 
 export interface DeliverSearch {
   from?: string;
@@ -119,13 +130,19 @@ function errorText(err: unknown): string {
   // Dovecot `NO [NONEXISTENT]` answer is indistinguishable from a broken
   // connection. Keep both so classification and the returned message are
   // accurate.
-  const { responseText } = err as Error & { responseText?: unknown };
+  const { responseText, serverResponseCode } = err as Error & {
+    responseText?: unknown;
+    serverResponseCode?: unknown;
+  };
   if (
     typeof responseText === 'string' &&
     responseText.length > 0 &&
     !err.message.includes(responseText)
   ) {
     return `${err.message}: ${responseText}`;
+  }
+  if (typeof serverResponseCode === 'string' && serverResponseCode.length > 0) {
+    return `${err.message}: [${serverResponseCode}]`;
   }
   return err.message;
 }
@@ -172,7 +189,7 @@ export function validateDestAddress(
     return {
       ok: false,
       kind: ERROR_KIND.DEST_DOMAIN_NOT_ALLOWED,
-      message: `destAddress domain "${domain}" is not in master_user.allowed_domains (${allowed.join(', ') || 'empty'})`,
+      message: `destAddress domain "${domain}" is not in mailbox_delivery.allowed_domains (${allowed.join(', ') || 'empty'})`,
     };
   }
   return { ok: true, address: normalized };
@@ -226,7 +243,7 @@ export async function resolveMasterPassword(
   if (!config.passwordFile) {
     throw new MoveError(
       ERROR_KIND.MASTER_PASSWORD_MISSING,
-      'master user password is not configured: set EMAIL_MCP_MASTER_PASSWORD or master_user.password_file',
+      'master user password is not configured: set EMAIL_MCP_MASTER_PASSWORD or mailbox_delivery.master_user.password_file',
     );
   }
 
@@ -309,7 +326,7 @@ async function auditWrite(
   args: DeliverArgs,
   destMailbox: string,
   item: DeliverItemResult,
-  password: string,
+  password: string | undefined,
 ): Promise<void> {
   try {
     await audit.log(
@@ -346,7 +363,7 @@ async function auditDryRun(
   destMailbox: string,
   destAddress: string,
   results: DeliverItemResult[],
-  password: string,
+  password: string | undefined,
 ): Promise<void> {
   try {
     await audit.log(
@@ -384,7 +401,18 @@ function loginError(err: unknown, password: string, loginUser: string): MoveErro
 
 function destLockError(err: unknown, destMailbox: string, password: string): MoveError {
   const msg = redact(errorText(err), password);
-  if (NONEXISTENT_RE.test(msg)) {
+  // imapflow's mailbox-open failure carries the useful signal in three places:
+  // `responseText` ("Mailbox doesn't exist: ..."), `serverResponseCode`
+  // (NONEXISTENT) and, for some versions, a boolean `mailboxMissing`. Any of
+  // them is enough; relying on `message` alone loses all three ("Command
+  // failed").
+  const details = err as { mailboxMissing?: unknown; serverResponseCode?: unknown };
+  const missing =
+    details.mailboxMissing === true ||
+    (typeof details.serverResponseCode === 'string' &&
+      details.serverResponseCode.toUpperCase() === 'NONEXISTENT') ||
+    NONEXISTENT_RE.test(msg);
+  if (missing) {
     return new MoveError(
       ERROR_KIND.DEST_MAILBOX_NOT_FOUND,
       `destination mailbox "${destMailbox}" does not exist; refusing to create it in another user's account`,
@@ -516,28 +544,43 @@ export class MailboxDeliverer {
 
   private readonly env: NodeJS.ProcessEnv;
 
+  private readonly doveadmRunner: DoveadmRunner | undefined;
+
+  private readonly sshExtraOptions: string[];
+
   constructor(
     private readonly connections: ConnectionManager,
-    private readonly config: MasterUserConfig,
+    private readonly config: MailboxDeliveryConfig,
     deps?: {
       createClient?: (opts: ImapFlowOptions) => ImapFlow;
       env?: NodeJS.ProcessEnv;
+      doveadmRunner?: DoveadmRunner;
+      sshExtraOptions?: string[];
     },
   ) {
     this.createClient = deps?.createClient ?? ((opts) => new ImapFlowClient(opts));
     this.env = deps?.env ?? process.env;
+    this.doveadmRunner = deps?.doveadmRunner;
+    this.sshExtraOptions = deps?.sshExtraOptions ?? [];
   }
 
-  async deliver(args: DeliverArgs): Promise<DeliverResult> {
+  async deliver(
+    args: DeliverArgs & { method?: DeliveryMethod },
+  ): Promise<DeliverResult & { method: DeliveryMethod }> {
+    const method = args.method ?? this.config.defaultMethod;
     const { sourceAccount, markUnread, confirm } = args;
     const dryRun = !confirm;
     let { sourceMailbox, destMailbox, destAddress } = args;
     let password: string | undefined;
     let passwordError: MoveError | undefined;
 
-    const failure = (kind: string, message: string): DeliverResult => ({
+    const failure = (
+      kind: string,
+      message: string,
+    ): DeliverResult & { method: DeliveryMethod } => ({
       success: false,
       dry_run: dryRun,
+      method,
       error_kind: kind,
       error_message: redact(message, password),
       source_account: sourceAccount,
@@ -546,6 +589,20 @@ export class MailboxDeliverer {
       dest_mailbox: destMailbox,
       mark_unread: markUnread,
       results: [],
+    });
+
+    const finish = (results: DeliverItemResult[]): DeliverResult & { method: DeliveryMethod } => ({
+      success: !results.some((r) => r.status === 'failed'),
+      dry_run: dryRun,
+      method,
+      error_kind: null,
+      error_message: null,
+      source_account: sourceAccount,
+      source_mailbox: sourceMailbox,
+      dest_address: destAddress,
+      dest_mailbox: destMailbox,
+      mark_unread: markUnread,
+      results,
     });
 
     try {
@@ -587,58 +644,64 @@ export class MailboxDeliverer {
       }
       destAddress = dest.address;
 
-      // 2. Resolve the password early so every later error can be redacted
-      // with the one secret this call owns — but DEFER reporting a missing or
-      // insecure password until we know there is actually something to copy.
-      // That keeps pure validation errors (too many, invalid id, no matches)
-      // ahead of a password-setup error, exactly as the PRD orders them.
-      try {
-        password = await resolveMasterPassword(this.config, this.env);
-      } catch (err) {
-        if (err instanceof MoveError) {
-          passwordError = err;
-        } else {
-          throw err;
+      // 2. The chosen method must be enabled in [mailbox_delivery]. This is a
+      // config/registration gate, not an IMAP capability.
+      if (method === 'doveadm') {
+        if (this.config.doveadm?.enabled !== true) {
+          return failure(
+            ERROR_KIND.METHOD_NOT_ENABLED,
+            'method "doveadm" is not enabled in [mailbox_delivery.doveadm]',
+          );
+        }
+      } else if (this.config.masterUser?.enabled !== true) {
+        return failure(
+          ERROR_KIND.METHOD_NOT_ENABLED,
+          'method "imap_master" is not enabled in [mailbox_delivery.master_user]',
+        );
+      }
+
+      // 3. The master password is only relevant to the optional imap_master
+      // method. Resolve it early for redaction, but DEFER reporting a missing
+      // or insecure password until we know there is something to copy.
+      const masterConfig = this.config.masterUser;
+      if (method === 'imap_master' && masterConfig) {
+        try {
+          password = await resolveMasterPassword(masterConfig, this.env);
+        } catch (err) {
+          if (err instanceof MoveError) {
+            passwordError = err;
+          } else {
+            throw err;
+          }
         }
       }
 
-      // 3. Resolve the UID list. Search mode reads the source mailbox only.
+      // 4. Resolve the UID list. Search mode reads the source mailbox only.
       const { uids, invalid } = await this.resolveUids(args, sourceAccount, sourceMailbox);
       if (uids.length > this.config.maxMessages) {
         return failure(
           ERROR_KIND.TOO_MANY_MESSAGES,
-          `${uids.length} messages resolved but master_user.max_messages is ${this.config.maxMessages}; nothing was written`,
+          `${uids.length} messages resolved but mailbox_delivery.max_messages is ${this.config.maxMessages}; nothing was written`,
         );
       }
       if (uids.length === 0) {
-        const anyFailed = invalid.length > 0;
-        return {
-          success: !anyFailed,
-          dry_run: dryRun,
-          error_kind: null,
-          error_message: null,
-          source_account: sourceAccount,
-          source_mailbox: sourceMailbox,
-          dest_address: destAddress,
-          dest_mailbox: destMailbox,
-          mark_unread: markUnread,
-          results: invalid,
-        };
+        return finish(invalid);
       }
 
-      if (passwordError) {
-        throw passwordError;
+      if (method === 'imap_master') {
+        if (passwordError) {
+          throw passwordError;
+        }
+        if (password === undefined) {
+          throw new MoveError(
+            ERROR_KIND.MASTER_PASSWORD_MISSING,
+            'master user password could not be resolved',
+          );
+        }
       }
-      if (password === undefined) {
-        throw new MoveError(
-          ERROR_KIND.MASTER_PASSWORD_MISSING,
-          'master user password could not be resolved',
-        );
-      }
-      const masterPassword = password;
 
-      // 4. FETCH every source message read-only. One fetch failure does not
-      // stop the batch; it becomes this item's failed result.
+      // 5. FETCH every source message read-only over IMAP, for both methods.
+      // One fetch failure does not stop the batch; it becomes a failed result.
       const fetched = await uids.reduce<Promise<FetchedItem[]>>(async (accP, uid) => {
         const acc = await accP;
         try {
@@ -657,75 +720,28 @@ export class MailboxDeliverer {
         return acc;
       }, Promise.resolve([]));
 
-      // 5. ONE ephemeral master client for the whole call. Never cached.
-      const server = this.config.imap ?? account.imap;
-      const loginUser = buildMasterLoginUser(
-        destAddress,
-        this.config.separator,
-        this.config.username,
-      );
-      const client = this.createClient({
-        host: server.host,
-        port: server.port,
-        secure: server.tls,
-        tls: { rejectUnauthorized: server.verifySsl },
-        auth: { user: loginUser, pass: password },
-        logger: false,
-      });
-      // Attach before connect(): an unhandled 'error' event would crash the
-      // process. The awaited command still surfaces the failure to us.
-      client.on('error', () => {
-        // Intentionally empty — errors are reported by the rejected command.
-      });
-
-      try {
-        try {
-          await client.connect();
-        } catch (err) {
-          throw loginError(err, password, loginUser);
-        }
-
-        let lock: { release: () => void } | undefined;
-        try {
-          try {
-            lock = await client.getMailboxLock(destMailbox);
-          } catch (err) {
-            throw destLockError(err, destMailbox, password);
-          }
-
-          const results = await fetched.reduce<Promise<DeliverItemResult[]>>(async (accP, item) => {
-            const acc = await accP;
-            acc.push(await deliverOne(client, args, destMailbox, item, masterPassword));
-            return acc;
-          }, Promise.resolve([]));
-
-          const all = [...invalid, ...results];
-
-          // A dry run audits one summary line; a real write audits per message
-          // (inside deliverOne). Audit failure is a warning, never a failure.
-          if (dryRun) {
-            await auditDryRun(args, sourceMailbox, destMailbox, destAddress, all, masterPassword);
-          }
-
-          const anyFailed = all.some((r) => r.status === 'failed');
-          return {
-            success: !anyFailed,
-            dry_run: dryRun,
-            error_kind: null,
-            error_message: null,
-            source_account: sourceAccount,
-            source_mailbox: sourceMailbox,
-            dest_address: destAddress,
-            dest_mailbox: destMailbox,
-            mark_unread: markUnread,
-            results: all,
-          };
-        } finally {
-          lock?.release();
-        }
-      } finally {
-        await logoutAndClose(client);
+      if (method === 'doveadm') {
+        return await this.deliverDoveadm(
+          args,
+          account,
+          fetched,
+          invalid,
+          sourceMailbox,
+          destMailbox,
+          destAddress,
+        );
       }
+
+      return await this.deliverImapMaster(
+        args,
+        account,
+        fetched,
+        invalid,
+        sourceMailbox,
+        destMailbox,
+        destAddress,
+        password,
+      );
     } catch (err) {
       if (err instanceof MoveError) {
         return failure(err.kind, err.message);
@@ -734,6 +750,147 @@ export class MailboxDeliverer {
         ERROR_KIND.CONNECTION_ERROR,
         `deliver_copy_to_mailbox failed: ${errorText(err)}`,
       );
+    }
+  }
+
+  /** Primary method: server-side doveadm copy over SSH. */
+  private async deliverDoveadm(
+    args: DeliverArgs,
+    account: AccountConfig,
+    fetched: FetchedItem[],
+    invalid: DeliverItemResult[],
+    sourceMailbox: string,
+    destMailbox: string,
+    destAddress: string,
+  ): Promise<DeliverResult & { method: DeliveryMethod }> {
+    const { doveadm } = this.config;
+    if (!doveadm) {
+      throw new MoveError(ERROR_KIND.METHOD_NOT_ENABLED, 'doveadm is not configured');
+    }
+    const runner =
+      this.doveadmRunner ?? new SshDoveadmRunner(doveadm, { extraOptions: this.sshExtraOptions });
+    const sourceUser = doveadm.sourceUsers[args.sourceAccount] ?? account.username;
+
+    const results = await deliverWithDoveadm({
+      runner,
+      config: doveadm,
+      sourceUser,
+      sourceMailbox,
+      destAddress,
+      destMailbox,
+      markUnread: args.markUnread,
+      confirm: args.confirm,
+      timeoutMs: doveadm.commandTimeoutSeconds * 1000,
+      items: fetched,
+      // Audit each result as it finishes. A call-level ssh/sudo failure later
+      // must not erase the record of copies that already landed.
+      onResult: args.confirm
+        ? async (result) => auditWrite(args, destMailbox, result, undefined)
+        : undefined,
+    });
+    const all = [...invalid, ...results];
+
+    if (!args.confirm) {
+      await auditDryRun(args, sourceMailbox, destMailbox, destAddress, all, undefined);
+    }
+
+    return {
+      success: !all.some((r) => r.status === 'failed'),
+      dry_run: !args.confirm,
+      method: 'doveadm',
+      error_kind: null,
+      error_message: null,
+      source_account: args.sourceAccount,
+      source_mailbox: sourceMailbox,
+      dest_address: destAddress,
+      dest_mailbox: destMailbox,
+      mark_unread: args.markUnread,
+      results: all,
+    };
+  }
+
+  /** Optional second method: Dovecot master-user IMAP login + APPEND. */
+  private async deliverImapMaster(
+    args: DeliverArgs,
+    account: AccountConfig,
+    fetched: FetchedItem[],
+    invalid: DeliverItemResult[],
+    sourceMailbox: string,
+    destMailbox: string,
+    destAddress: string,
+    password: string | undefined,
+  ): Promise<DeliverResult & { method: DeliveryMethod }> {
+    const { masterUser } = this.config;
+    if (!masterUser || !password) {
+      throw new MoveError(
+        ERROR_KIND.METHOD_NOT_ENABLED,
+        'imap_master is not configured or has no password',
+      );
+    }
+
+    const server = masterUser.imap ?? account.imap;
+    const loginUser = buildMasterLoginUser(destAddress, masterUser.separator, masterUser.username);
+    const client = this.createClient({
+      host: server.host,
+      port: server.port,
+      secure: server.tls,
+      tls: { rejectUnauthorized: server.verifySsl },
+      auth: { user: loginUser, pass: password },
+      logger: false,
+    });
+    // Attach before connect(): an unhandled 'error' event would crash the
+    // process. The awaited command still surfaces the failure to us.
+    client.on('error', () => {
+      // Intentionally empty — errors are reported by the rejected command.
+    });
+
+    try {
+      try {
+        await client.connect();
+      } catch (err) {
+        throw loginError(err, password, loginUser);
+      }
+
+      let lock: { release: () => void } | undefined;
+      try {
+        try {
+          lock = await client.getMailboxLock(destMailbox);
+        } catch (err) {
+          throw destLockError(err, destMailbox, password);
+        }
+
+        const results = await fetched.reduce<Promise<DeliverItemResult[]>>(async (accP, item) => {
+          const acc = await accP;
+          acc.push(await deliverOne(client, args, destMailbox, item, password));
+          return acc;
+        }, Promise.resolve([]));
+
+        const all = [...invalid, ...results];
+
+        // A dry run audits one summary line; a real write audits per message
+        // (inside deliverOne). Audit failure is a warning, never a failure.
+        if (!args.confirm) {
+          await auditDryRun(args, sourceMailbox, destMailbox, destAddress, all, password);
+        }
+
+        return {
+          success: !all.some((r) => r.status === 'failed'),
+          dry_run: !args.confirm,
+          method: 'imap_master',
+          error_kind: null,
+          error_message: null,
+          source_account: args.sourceAccount,
+          source_mailbox: sourceMailbox,
+          dest_address: destAddress,
+          dest_mailbox: destMailbox,
+          mark_unread: args.markUnread,
+          results: all,
+        };
+      } finally {
+        lock?.release();
+      }
+    } finally {
+      await logoutAndClose(client);
     }
   }
 

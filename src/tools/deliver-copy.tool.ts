@@ -2,16 +2,19 @@
  * MCP tool: deliver_copy_to_mailbox
  *
  * Puts a COPY of one or more messages into another user's mailbox on the SAME
- * Dovecot server, using a master-user IMAP login — no password for the target
- * user is needed. Raw RFC822, flags (filtered) and INTERNALDATE are preserved,
- * so the copy reads as natively delivered. The source is never touched.
+ * Dovecot server. Two methods:
+ *   - doveadm over SSH (primary): server-side copy, no target password.
+ *   - master-user IMAP login (optional): APPEND the raw RFC822.
+ * Both preserve the original sender/date/Message-ID/MIME and INTERNALDATE, so
+ * the copy reads as natively delivered. The source is never touched.
  *
- * Thin wrapper: validation, the master client, dedup and APPEND all live in
- * MailboxDeliverer (src/routing/mailbox-delivery.ts). The tool only sanitizes
- * the two mailbox names, calls it, and formats the text + JSON output.
+ * Thin wrapper: validation, transport selection, dedup and the write all live
+ * in MailboxDeliverer (src/routing/mailbox-delivery.ts). The tool only
+ * sanitizes the two mailbox names, calls it, and formats the text + JSON.
  *
- * Registered only when `[master_user] enabled = true` AND the server is not in
- * read-only mode — the read-only gate is registration, not a runtime error.
+ * Registered only when `[mailbox_delivery]` has at least one method enabled AND
+ * the server is not in read-only mode — the read-only gate is registration,
+ * not a runtime error.
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -21,7 +24,7 @@ import type ConnectionManager from '../connections/manager.js';
 import type { DeliverResult } from '../routing/mailbox-delivery.js';
 import { MailboxDeliverer } from '../routing/mailbox-delivery.js';
 import { sanitizeMailboxName } from '../safety/validation.js';
-import type { AppConfig } from '../types/index.js';
+import type { AppConfig, DeliveryMethod } from '../types/index.js';
 
 const SearchSchema = z.object({
   from: z.string().optional().describe('From header contains this'),
@@ -38,10 +41,11 @@ function countStatus(result: DeliverResult, status: DeliverResult['results'][num
 }
 
 /** Text header per the PRD, then the full JSON result. */
-function summarize(result: DeliverResult): string {
+function summarize(result: DeliverResult & { method: DeliveryMethod }): string {
   const json = JSON.stringify(result, null, 2);
+  const prefix = `[${result.method}] `;
   if (result.error_kind !== null) {
-    return `deliver_copy_to_mailbox failed (${result.error_kind}): ${result.error_message ?? 'unknown error'}\n\n${json}`;
+    return `${prefix}deliver_copy_to_mailbox failed (${result.error_kind}): ${result.error_message ?? 'unknown error'}\n\n${json}`;
   }
 
   const failed = countStatus(result, 'failed');
@@ -55,13 +59,13 @@ function summarize(result: DeliverResult): string {
       `Dry run: ${would} would be copied to ${result.dest_address} ${result.dest_mailbox}, ` +
       `${present} already present.${failedNote}${empty} Nothing was written. ` +
       'Call again with confirm=true to copy.';
-    return `${header}\n\n${json}`;
+    return `${prefix}${header}\n\n${json}`;
   }
 
   const copied = countStatus(result, 'copied');
   const present = countStatus(result, 'already_present') + countStatus(result, 'duplicate_skipped');
   const header = `Copied ${copied}/${result.results.length} (${present} already present, ${failed} failed).${empty}`;
-  return `${header}\n\n${json}`;
+  return `${prefix}${header}\n\n${json}`;
 }
 
 export default function registerDeliverCopyTool(
@@ -69,12 +73,14 @@ export default function registerDeliverCopyTool(
   connections: ConnectionManager,
   config: AppConfig,
 ): void {
-  const { masterUser } = config;
-  if (!masterUser?.enabled) {
+  const { mailboxDelivery } = config;
+  const anyMethodEnabled =
+    mailboxDelivery?.doveadm?.enabled === true || mailboxDelivery?.masterUser?.enabled === true;
+  if (!mailboxDelivery || !anyMethodEnabled) {
     return;
   }
 
-  const deliverer = new MailboxDeliverer(connections, masterUser);
+  const deliverer = new MailboxDeliverer(connections, mailboxDelivery);
 
   server.tool(
     'deliver_copy_to_mailbox',
@@ -82,7 +88,7 @@ export default function registerDeliverCopyTool(
       'using a master-user login (no target-user password needed). The copy keeps the raw ' +
       'RFC822 bytes, the original sender/date/Message-ID/attachments and the INTERNALDATE, ' +
       'so it looks natively delivered, not forwarded. It arrives UNREAD by default. ' +
-      'destAddress must be on master_user.allowed_domains. Default is a DRY RUN: it proves ' +
+      'destAddress must be on mailbox_delivery.allowed_domains. Default is a DRY RUN: it proves ' +
       'the login and reports what would be copied, writing nothing. Call again with ' +
       'confirm=true to write. Message-ID duplicates are skipped. The source is never ' +
       'modified or deleted. Exactly one of emailIds or search is required.',
@@ -114,6 +120,12 @@ export default function registerDeliverCopyTool(
         .boolean()
         .default(false)
         .describe('false = dry run (writes nothing); true = actually copy'),
+      method: z
+        .enum(['doveadm', 'imap_master'])
+        .optional()
+        .describe(
+          'Delivery method. Default: mailbox_delivery.default_method (doveadm when configured).',
+        ),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     async ({
@@ -125,6 +137,7 @@ export default function registerDeliverCopyTool(
       destMailbox,
       markUnread,
       confirm,
+      method,
     }) => {
       try {
         const cleanSource = sanitizeMailboxName(sourceMailbox);
@@ -142,6 +155,7 @@ export default function registerDeliverCopyTool(
           destMailbox: cleanDest,
           markUnread,
           confirm,
+          method,
         });
         return {
           ...(result.success ? {} : { isError: true }),

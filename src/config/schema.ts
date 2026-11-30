@@ -272,39 +272,90 @@ export const MaildirConfigSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// Master user — `[master_user]` in config.toml (deliver_copy_to_mailbox)
+// Mailbox delivery — `[mailbox_delivery]` in config.toml
 // ---------------------------------------------------------------------------
-// Optional and OFF by default. Dovecot master-user login lets one credential
-// act as any mailbox on the server, so the allowlist is required when enabled.
-// The password itself is deliberately NOT part of this config or AppConfig: it
-// is resolved at call time by resolveMasterPassword().
+// Optional and OFF by default. `deliver_copy_to_mailbox` has two mutually
+// exclusive transports: doveadm over SSH (primary) and the optional Dovecot
+// master-user IMAP login. The allowlist is required whenever the section is
+// present because both methods can reach any mailbox on the server.
 
-export const MasterUserConfigSchema = z
+/** Doveadm path: absolute, conservative characters, no dot segments. */
+const DOVEADM_PATH_RE = /^\/[A-Za-z0-9._/-]+$/;
+
+export const DoveadmConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  ssh_host: z
+    .string()
+    .regex(
+      SSH_HOST_RE,
+      'mailbox_delivery.doveadm.ssh_host must be an ssh_config alias or user@host',
+    )
+    .default('mailserver'),
+  ssh_port: z.number().int().min(1).max(65535).optional(),
+  doveadm_path: z
+    .string()
+    .regex(
+      DOVEADM_PATH_RE,
+      'mailbox_delivery.doveadm.doveadm_path must be an absolute path of [A-Za-z0-9._/-]',
+    )
+    .refine((p) => !p.split('/').some((seg) => seg === '..' || seg === '.'), {
+      message: 'mailbox_delivery.doveadm.doveadm_path must not contain "." or ".." segments',
+    })
+    .default('/usr/bin/doveadm'),
+  connect_timeout_seconds: z.number().int().min(1).max(60).default(10),
+  command_timeout_seconds: z.number().int().min(5).max(600).default(60),
+  /** Optional ssh identity file. The loader expands a leading `~`. */
+  identity_file: z
+    .string()
+    .min(1)
+    .refine((p) => p === '~' || p.startsWith('~/') || p.startsWith('/'), {
+      message: 'mailbox_delivery.doveadm.identity_file must be an absolute path or start with ~/',
+    })
+    .optional(),
+  /** Source account name → Dovecot login name, when they differ. */
+  source_users: z.record(z.string().min(1), z.string().min(1)).default({}),
+});
+
+export const MasterUserConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  username: z
+    .string()
+    .regex(MASTER_USERNAME_RE, 'master_user.username must match [A-Za-z0-9._@+-]{1,128}'),
+  password_file: z.string().min(1).optional(),
+  separator: z
+    .string()
+    .regex(MASTER_SEPARATOR_RE, 'master_user.separator must be one non-alphanumeric character')
+    .default('*'),
+  /** Optional master-login server; when absent the source account's IMAP is used. */
+  imap: ImapConfigSchema.optional(),
+});
+
+export const MailboxDeliveryConfigSchema = z
   .object({
-    enabled: z.boolean().default(false),
-    username: z
-      .string()
-      .regex(MASTER_USERNAME_RE, 'master_user.username must match [A-Za-z0-9._@+-]{1,128}'),
-    password_file: z.string().min(1).optional(),
-    separator: z
-      .string()
-      .regex(MASTER_SEPARATOR_RE, 'master_user.separator must be one non-alphanumeric character')
-      .default('*'),
     /** Exact domains only — a subdomain is not covered by its parent. */
-    allowed_domains: z.array(z.string().toLowerCase().regex(DOMAIN_RE)).default([]),
+    allowed_domains: z
+      .array(z.string().toLowerCase().regex(DOMAIN_RE))
+      .min(1, 'mailbox_delivery.allowed_domains must be non-empty'),
     max_messages: z.number().int().min(1).max(500).default(50),
-    /** Optional master-login server; when absent the source account's IMAP is used. */
-    imap: ImapConfigSchema.optional(),
+    default_method: z.enum(['doveadm', 'imap_master']).default('doveadm'),
+    doveadm: DoveadmConfigSchema.optional(),
+    master_user: MasterUserConfigSchema.optional(),
   })
-  .refine((c) => !c.enabled || c.allowed_domains.length > 0, {
-    message: 'master_user.allowed_domains must be non-empty when master_user.enabled = true',
-    path: ['allowed_domains'],
-  });
+  .refine(
+    (c) =>
+      c.default_method === 'doveadm'
+        ? c.doveadm?.enabled === true
+        : c.master_user?.enabled === true,
+    {
+      message: 'mailbox_delivery.default_method must name an enabled method',
+      path: ['default_method'],
+    },
+  );
 
 export const AppConfigFileSchema = z.object({
   database: DatabaseConfigSchema.optional(),
   maildir: MaildirConfigSchema.optional(),
-  master_user: MasterUserConfigSchema.optional(),
+  mailbox_delivery: MailboxDeliveryConfigSchema.optional(),
   settings: SettingsSchema.default({
     rate_limit: 10,
     read_only: false,
@@ -342,4 +393,6 @@ export type RawAppConfig = z.infer<typeof AppConfigFileSchema>;
 export type RawSearchPreset = z.infer<typeof SearchPresetSchema>;
 export type RawDatabaseConfig = z.infer<typeof DatabaseConfigSchema>;
 export type RawMaildirConfig = z.infer<typeof MaildirConfigSchema>;
+export type RawDoveadmConfig = z.infer<typeof DoveadmConfigSchema>;
 export type RawMasterUserConfig = z.infer<typeof MasterUserConfigSchema>;
+export type RawMailboxDeliveryConfig = z.infer<typeof MailboxDeliveryConfigSchema>;

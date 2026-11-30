@@ -15,7 +15,7 @@ import type { ImapFlow, ImapFlowOptions } from 'imapflow';
 
 import type ConnectionManager from '../connections/manager.js';
 import audit from '../safety/audit.js';
-import type { MasterUserConfig } from '../types/index.js';
+import type { MailboxDeliveryConfig, MasterUserConfig } from '../types/index.js';
 import { ERROR_KIND, MoveError, WARNING_KIND } from './error-kinds.js';
 import type { DeliverArgs } from './mailbox-delivery.js';
 import {
@@ -105,12 +105,17 @@ function fakeConnections(source: FakeSourceClient): ConnectionManager {
   } as unknown as ConnectionManager;
 }
 
-const CONFIG: MasterUserConfig = {
+const MASTER_CONFIG: MasterUserConfig = {
   enabled: true,
   username: 'mcpmaster',
   separator: '*',
+};
+
+const CONFIG: MailboxDeliveryConfig = {
   allowedDomains: ['example.com'],
   maxMessages: 50,
+  defaultMethod: 'imap_master',
+  masterUser: MASTER_CONFIG,
 };
 
 const BASE_ARGS: DeliverArgs = {
@@ -223,7 +228,7 @@ describe('resolveMasterPassword', () => {
   it('env wins over the password file', async () => {
     const file = await passwordFile('pass', 'from-file\n', 0o600);
     const password = await resolveMasterPassword(
-      { ...CONFIG, passwordFile: file },
+      { ...MASTER_CONFIG, passwordFile: file },
       { EMAIL_MCP_MASTER_PASSWORD: 'from-env' },
     );
     expect(password).toBe('from-env');
@@ -231,14 +236,14 @@ describe('resolveMasterPassword', () => {
 
   it('reads the first line of a 0600 file, trimmed', async () => {
     const file = await passwordFile('pass', '  from-file  \nsecond-line\n', 0o600);
-    const password = await resolveMasterPassword({ ...CONFIG, passwordFile: file }, {});
+    const password = await resolveMasterPassword({ ...MASTER_CONFIG, passwordFile: file }, {});
     expect(password).toBe('from-file');
   });
 
   it('refuses a group/other-readable file and says chmod 600', async () => {
     const file = await passwordFile('pass', 'secret\n', 0o644);
     await expect(
-      resolveMasterPassword({ ...CONFIG, passwordFile: file }, {}),
+      resolveMasterPassword({ ...MASTER_CONFIG, passwordFile: file }, {}),
     ).rejects.toMatchObject({
       kind: ERROR_KIND.MASTER_PASSWORD_FILE_INSECURE,
     });
@@ -246,27 +251,27 @@ describe('resolveMasterPassword', () => {
 
   it('allows 0600 (owner-only) even though other+group owner bits are set', async () => {
     const file = await passwordFile('pass', 'secret\n', 0o600);
-    await expect(resolveMasterPassword({ ...CONFIG, passwordFile: file }, {})).resolves.toBe(
+    await expect(resolveMasterPassword({ ...MASTER_CONFIG, passwordFile: file }, {})).resolves.toBe(
       'secret',
     );
   });
 
   it('reports master_password_missing when there is no env and no file path', async () => {
-    await expect(resolveMasterPassword(CONFIG, {})).rejects.toMatchObject({
+    await expect(resolveMasterPassword(MASTER_CONFIG, {})).rejects.toMatchObject({
       kind: ERROR_KIND.MASTER_PASSWORD_MISSING,
     });
   });
 
   it('reports master_password_missing when the file does not exist', async () => {
     await expect(
-      resolveMasterPassword({ ...CONFIG, passwordFile: path.join(tmpDir, 'nope') }, {}),
+      resolveMasterPassword({ ...MASTER_CONFIG, passwordFile: path.join(tmpDir, 'nope') }, {}),
     ).rejects.toMatchObject({ kind: ERROR_KIND.MASTER_PASSWORD_MISSING });
   });
 
   it('reports master_password_missing when the file is empty', async () => {
     const file = await passwordFile('pass', '\n', 0o600);
     await expect(
-      resolveMasterPassword({ ...CONFIG, passwordFile: file }, {}),
+      resolveMasterPassword({ ...MASTER_CONFIG, passwordFile: file }, {}),
     ).rejects.toMatchObject({ kind: ERROR_KIND.MASTER_PASSWORD_MISSING });
   });
 });
@@ -278,7 +283,7 @@ describe('MailboxDeliverer', () => {
   let auditLog: ReturnType<typeof vi.spyOn>;
   let deliverer: MailboxDeliverer;
 
-  function makeDeliverer(config: MasterUserConfig = CONFIG): MailboxDeliverer {
+  function makeDeliverer(config: MailboxDeliveryConfig = CONFIG): MailboxDeliverer {
     createClient = vi.fn().mockReturnValue(master as unknown as ImapFlow);
     return new MailboxDeliverer(fakeConnections(source), config, {
       createClient: createClient as unknown as (opts: ImapFlowOptions) => ImapFlow,
@@ -330,6 +335,7 @@ describe('MailboxDeliverer', () => {
 
     expect(r.success).toBe(true);
     expect(r.dry_run).toBe(true);
+    expect(r.method).toBe('imap_master');
     expect(r.results).toHaveLength(1);
     expect(r.results[0].status).toBe('would_copy');
     expect(r.results[0].source_uid).toBe(5);
@@ -561,6 +567,20 @@ describe('MailboxDeliverer', () => {
     expect(r.error_kind).toBe(ERROR_KIND.DEST_MAILBOX_NOT_FOUND);
     expect(master.append).not.toHaveBeenCalled();
     expect(master.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps mailboxMissing/serverResponseCode to dest_mailbox_not_found too', async () => {
+    master.getMailboxLock.mockRejectedValue(
+      Object.assign(new Error('Command failed'), { mailboxMissing: true }),
+    );
+    const byFlag = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+    expect(byFlag.error_kind).toBe(ERROR_KIND.DEST_MAILBOX_NOT_FOUND);
+
+    master.getMailboxLock.mockRejectedValue(
+      Object.assign(new Error('Command failed'), { serverResponseCode: 'NONEXISTENT' }),
+    );
+    const byCode = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+    expect(byCode.error_kind).toBe(ERROR_KIND.DEST_MAILBOX_NOT_FOUND);
   });
 
   it('always logs out, including when the destination lock fails', async () => {

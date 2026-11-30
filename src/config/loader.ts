@@ -12,7 +12,9 @@ import { parse as parseTOML, stringify as stringifyTOML } from 'smol-toml';
 import type {
   AccountConfig,
   AppConfig,
+  DoveadmConfig,
   HookRule,
+  MailboxDeliveryConfig,
   MaildirConfig,
   MasterUserConfig,
   OAuth2Config,
@@ -306,15 +308,31 @@ function expandHome(filePath: string): string {
   return filePath;
 }
 
-function normalizeMasterUserConfig(raw: RawAppConfig['master_user']): MasterUserConfig | undefined {
+type RawMailboxDelivery = NonNullable<RawAppConfig['mailbox_delivery']>;
+
+function normalizeDoveadmConfig(raw: RawMailboxDelivery['doveadm']): DoveadmConfig | undefined {
+  if (!raw) return undefined;
+  return {
+    enabled: raw.enabled,
+    sshHost: raw.ssh_host,
+    sshPort: raw.ssh_port,
+    doveadmPath: raw.doveadm_path,
+    connectTimeoutSeconds: raw.connect_timeout_seconds,
+    commandTimeoutSeconds: raw.command_timeout_seconds,
+    identityFile: raw.identity_file ? expandHome(raw.identity_file) : undefined,
+    sourceUsers: raw.source_users,
+  };
+}
+
+function normalizeMasterUserConfig(
+  raw: RawMailboxDelivery['master_user'],
+): MasterUserConfig | undefined {
   if (!raw) return undefined;
   return {
     enabled: raw.enabled,
     username: raw.username,
     passwordFile: raw.password_file ? expandHome(raw.password_file) : undefined,
     separator: raw.separator,
-    allowedDomains: raw.allowed_domains,
-    maxMessages: raw.max_messages,
     imap: raw.imap
       ? {
           host: raw.imap.host,
@@ -327,11 +345,24 @@ function normalizeMasterUserConfig(raw: RawAppConfig['master_user']): MasterUser
   };
 }
 
+function normalizeMailboxDeliveryConfig(
+  raw: RawAppConfig['mailbox_delivery'],
+): MailboxDeliveryConfig | undefined {
+  if (!raw) return undefined;
+  return {
+    allowedDomains: raw.allowed_domains,
+    maxMessages: raw.max_messages,
+    defaultMethod: raw.default_method,
+    doveadm: normalizeDoveadmConfig(raw.doveadm),
+    masterUser: normalizeMasterUserConfig(raw.master_user),
+  };
+}
+
 function normalizeConfig(raw: RawAppConfig): AppConfig {
   return {
     database: resolveDatabaseConfig(raw.database),
     maildir: normalizeMaildirConfig(raw.maildir),
-    masterUser: normalizeMasterUserConfig(raw.master_user),
+    mailboxDelivery: normalizeMailboxDeliveryConfig(raw.mailbox_delivery),
     settings: {
       rateLimit: raw.settings.rate_limit,
       readOnly: raw.settings.read_only,

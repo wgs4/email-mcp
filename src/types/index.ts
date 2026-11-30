@@ -180,12 +180,12 @@ export interface AppConfig {
    */
   maildir?: MaildirConfig;
   /**
-   * Dovecot master-user login (`[master_user]` in config.toml). Undefined when
-   * the section is absent. `deliver_copy_to_mailbox` is registered only when
-   * `enabled` is true. The password is never stored here — see
-   * `resolveMasterPassword()`.
+   * Mailbox delivery (`[mailbox_delivery]` in config.toml). Undefined when the
+   * section is absent. `deliver_copy_to_mailbox` is registered only when at
+   * least one method is enabled. The master-user password is never stored here
+   * — see `resolveMasterPassword()`.
    */
-  masterUser?: MasterUserConfig;
+  mailboxDelivery?: MailboxDeliveryConfig;
 }
 
 /** Camel-cased `[maildir]` section. See docs/maildir-search.md. */
@@ -209,7 +209,26 @@ export interface MaildirConfig {
   concurrency: number;
 }
 
-/** Camel-cased `[master_user]` section. The password is resolved at call time. */
+export type DeliveryMethod = 'doveadm' | 'imap_master';
+
+/** Camel-cased `[mailbox_delivery.doveadm]` section. */
+export interface DoveadmConfig {
+  enabled: boolean;
+  /** ssh_config alias or user@host. */
+  sshHost: string;
+  /** Optional ssh port; absent = ssh_config / 22. */
+  sshPort?: number;
+  /** Absolute path to doveadm, matching the sudoers rule. */
+  doveadmPath: string;
+  connectTimeoutSeconds: number;
+  commandTimeoutSeconds: number;
+  /** Optional ssh identity file, with `~` expanded by the loader. */
+  identityFile?: string;
+  /** Source account name → Dovecot login name, when they differ. */
+  sourceUsers: Record<string, string>;
+}
+
+/** Camel-cased `[mailbox_delivery.master_user]` section. */
 export interface MasterUserConfig {
   enabled: boolean;
   /** Dovecot master user account name. */
@@ -218,11 +237,18 @@ export interface MasterUserConfig {
   passwordFile?: string;
   /** Dovecot `auth_master_user_separator`. */
   separator: string;
+  /** Optional master-login IMAP server; absent = the source account's imap. */
+  imap?: ImapConfig;
+}
+
+/** Camel-cased `[mailbox_delivery]` section. */
+export interface MailboxDeliveryConfig {
   /** Exact, lower-cased domains this tool may deliver into. */
   allowedDomains: string[];
   maxMessages: number;
-  /** Optional master-login IMAP server; absent = the source account's imap. */
-  imap?: ImapConfig;
+  defaultMethod: DeliveryMethod;
+  doveadm?: DoveadmConfig;
+  masterUser?: MasterUserConfig;
 }
 
 // ---------------------------------------------------------------------------

@@ -302,11 +302,11 @@ read_only = true
   });
 });
 
-describe('master_user config', () => {
+describe('mailbox_delivery config', () => {
   let tmpDir: string;
 
   beforeEach(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'email-mcp-master-config-'));
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'email-mcp-delivery-config-'));
   });
 
   afterEach(async () => {
@@ -319,23 +319,36 @@ describe('master_user config', () => {
 
     const config = await loadConfig(configPath);
 
-    expect(config.masterUser).toBeUndefined();
+    expect(config.mailboxDelivery).toBeUndefined();
   });
 
-  it('normalizes snake_case, lower-cases domains and expands ~ in password_file', async () => {
+  it('normalizes both methods, source_users and ~ paths', async () => {
     const configPath = path.join(tmpDir, 'config.toml');
     await fs.writeFile(
       configPath,
       `${MINIMAL_TOML}
-[master_user]
+[mailbox_delivery]
+allowed_domains = ["WGSUSA.com"]
+max_messages = 25
+default_method = "doveadm"
+
+[mailbox_delivery.doveadm]
+enabled = true
+ssh_host = "itdept@192.168.1.196"
+ssh_port = 23500
+doveadm_path = "/usr/bin/doveadm"
+connect_timeout_seconds = 5
+command_timeout_seconds = 30
+identity_file = "~/.ssh/id_ed25519"
+source_users = { "wgs-usa" = "david@example.com" }
+
+[mailbox_delivery.master_user]
 enabled = true
 username = "mcp-deliver"
 password_file = "~/.config/email-mcp/master-user.pass"
 separator = "*"
-allowed_domains = ["WGSUSA.com"]
-max_messages = 25
 
-[master_user.imap]
+[mailbox_delivery.master_user.imap]
 host = "mail.example.com"
 port = 143
 tls = false
@@ -347,52 +360,92 @@ verify_ssl = false
 
     const config = await loadConfig(configPath);
 
-    expect(config.masterUser).toEqual({
-      enabled: true,
-      username: 'mcp-deliver',
-      passwordFile: path.join(os.homedir(), '.config/email-mcp/master-user.pass'),
-      separator: '*',
+    expect(config.mailboxDelivery).toEqual({
       allowedDomains: ['wgsusa.com'],
       maxMessages: 25,
-      imap: {
-        host: 'mail.example.com',
-        port: 143,
-        tls: false,
-        starttls: true,
-        verifySsl: false,
+      defaultMethod: 'doveadm',
+      doveadm: {
+        enabled: true,
+        sshHost: 'itdept@192.168.1.196',
+        sshPort: 23500,
+        doveadmPath: '/usr/bin/doveadm',
+        connectTimeoutSeconds: 5,
+        commandTimeoutSeconds: 30,
+        identityFile: path.join(os.homedir(), '.ssh/id_ed25519'),
+        sourceUsers: { 'wgs-usa': 'david@example.com' },
+      },
+      masterUser: {
+        enabled: true,
+        username: 'mcp-deliver',
+        passwordFile: path.join(os.homedir(), '.config/email-mcp/master-user.pass'),
+        separator: '*',
+        imap: {
+          host: 'mail.example.com',
+          port: 143,
+          tls: false,
+          starttls: true,
+          verifySsl: false,
+        },
       },
     });
   });
 
-  it('loads a disabled section with an empty allowlist', async () => {
+  it('loads the optional imap_master method with doveadm disabled', async () => {
     const configPath = path.join(tmpDir, 'config.toml');
     await fs.writeFile(
       configPath,
       `${MINIMAL_TOML}
-[master_user]
+[mailbox_delivery]
+allowed_domains = ["example.com"]
+default_method = "imap_master"
+
+[mailbox_delivery.doveadm]
 enabled = false
+
+[mailbox_delivery.master_user]
+enabled = true
 username = "mcp-deliver"
-allowed_domains = []
 `,
       'utf-8',
     );
 
     const config = await loadConfig(configPath);
 
-    expect(config.masterUser?.enabled).toBe(false);
-    expect(config.masterUser?.allowedDomains).toEqual([]);
-    expect(config.masterUser?.separator).toBe('*');
+    expect(config.mailboxDelivery?.defaultMethod).toBe('imap_master');
+    expect(config.mailboxDelivery?.doveadm?.enabled).toBe(false);
+    expect(config.mailboxDelivery?.masterUser?.enabled).toBe(true);
+    expect(config.mailboxDelivery?.masterUser?.separator).toBe('*');
   });
 
-  it('rejects enabled = true with an empty allowlist', async () => {
+  it('rejects an empty allowlist', async () => {
     const configPath = path.join(tmpDir, 'config.toml');
     await fs.writeFile(
       configPath,
       `${MINIMAL_TOML}
-[master_user]
-enabled = true
-username = "mcp-deliver"
+[mailbox_delivery]
 allowed_domains = []
+default_method = "doveadm"
+
+[mailbox_delivery.doveadm]
+enabled = true
+`,
+      'utf-8',
+    );
+
+    await expect(loadConfig(configPath)).rejects.toThrow();
+  });
+
+  it('rejects a default_method that is not enabled', async () => {
+    const configPath = path.join(tmpDir, 'config.toml');
+    await fs.writeFile(
+      configPath,
+      `${MINIMAL_TOML}
+[mailbox_delivery]
+allowed_domains = ["example.com"]
+default_method = "imap_master"
+
+[mailbox_delivery.doveadm]
+enabled = true
 `,
       'utf-8',
     );

@@ -12,7 +12,7 @@ import { z } from 'zod';
 import type ConnectionManager from '../connections/manager.js';
 import type { DeliverResult } from '../routing/mailbox-delivery.js';
 import { MailboxDeliverer } from '../routing/mailbox-delivery.js';
-import type { AppConfig } from '../types/index.js';
+import type { AppConfig, DeliveryMethod } from '../types/index.js';
 import registerDeliverCopyTool from './deliver-copy.tool.js';
 
 interface CapturedTool {
@@ -65,12 +65,15 @@ function createConfig(enabled = true): AppConfig {
     },
     accounts: [],
     searches: [],
-    masterUser: {
-      enabled,
-      username: 'mcpmaster',
-      separator: '*',
+    mailboxDelivery: {
       allowedDomains: ['example.com'],
       maxMessages: 50,
+      defaultMethod: 'imap_master',
+      masterUser: {
+        enabled,
+        username: 'mcpmaster',
+        separator: '*',
+      },
     },
   };
 }
@@ -92,10 +95,13 @@ function item(overrides: Partial<DeliverResult['results'][number]> = {}) {
   };
 }
 
-function result(overrides: Partial<DeliverResult> = {}): DeliverResult {
+function result(
+  overrides: Partial<DeliverResult & { method: DeliveryMethod }> = {},
+): DeliverResult & { method: DeliveryMethod } {
   return {
     success: true,
     dry_run: true,
+    method: 'imap_master',
     error_kind: null,
     error_message: null,
     source_account: 'wgs-usa',
@@ -115,14 +121,14 @@ describe('deliver_copy_to_mailbox tool', () => {
     vi.restoreAllMocks();
   });
 
-  it('is not registered when master_user is disabled or absent', () => {
+  it('is not registered when no delivery method is enabled or the section is absent', () => {
     const disabled = fakeServer();
     registerDeliverCopyTool(disabled.server, connections, createConfig(false));
     expect(disabled.tools).toHaveLength(0);
 
     const absent = fakeServer();
     const config = createConfig(true);
-    delete config.masterUser;
+    delete config.mailboxDelivery;
     registerDeliverCopyTool(absent.server, connections, config);
     expect(absent.tools).toHaveLength(0);
   });
@@ -145,6 +151,8 @@ describe('deliver_copy_to_mailbox tool', () => {
       markUnread: true,
       confirm: false,
     });
+    expect(schema.parse({ ...parsed, method: 'doveadm' }).method).toBe('doveadm');
+    expect(schema.safeParse({ ...parsed, method: 'smtp' }).success).toBe(false);
     expect(tool.description).toContain('DRY RUN');
   });
 
@@ -181,6 +189,7 @@ describe('deliver_copy_to_mailbox tool', () => {
       emailIds: '5',
       markUnread: true,
       confirm: false,
+      method: 'doveadm',
     });
 
     const delivered = deliver.mock.calls[0][0];
@@ -189,6 +198,7 @@ describe('deliver_copy_to_mailbox tool', () => {
       destMailbox: 'INBOX.Archive',
       emailIds: ['5'],
       confirm: false,
+      method: 'doveadm',
     });
   });
 
@@ -213,7 +223,9 @@ describe('deliver_copy_to_mailbox tool', () => {
 
     expect(r.isError).toBeUndefined();
     const [header, json] = r.content[0].text.split('\n\n');
-    expect(header).toContain('Dry run: 1 would be copied to melissa@example.com INBOX');
+    expect(header).toContain(
+      '[imap_master] Dry run: 1 would be copied to melissa@example.com INBOX',
+    );
     expect(header).toContain('1 already present');
     expect(header).toContain('Call again with confirm=true');
     expect(JSON.parse(json)).toMatchObject({ dry_run: true, success: true });
@@ -249,7 +261,9 @@ describe('deliver_copy_to_mailbox tool', () => {
     });
 
     expect(r.isError).toBe(true);
-    expect(r.content[0].text.split('\n\n')[0]).toBe('Copied 1/2 (0 already present, 1 failed).');
+    expect(r.content[0].text.split('\n\n')[0]).toBe(
+      '[imap_master] Copied 1/2 (0 already present, 1 failed).',
+    );
   });
 
   it('reports a call-level failure in the header', async () => {
