@@ -10,6 +10,7 @@ The format follows [Conventional Commits](https://www.conventionalcommits.org/) 
 
 #### ✨ Features
 
+- **(routing)** add `deliver_copy_to_mailbox` with doveadm-over-SSH and optional master-user IMAP delivery
 - **(alerts)** add notification setup diagnostics and AI-configurable alerts - ([34e288a](https://github.com/codefuturist/email-mcp/commit/34e288acb3a3330fd4eca0a583540ec877d9912c))
 - **(alerts)** add urgency-based multi-channel notification system - ([b2425df](https://github.com/codefuturist/email-mcp/commit/b2425df6c917436e056e5cc8002ce684fc898694))
 - **(cli)** add notify command for testing desktop notifications - ([687f7d2](https://github.com/codefuturist/email-mcp/commit/687f7d26449d97d56bd9d94b7e67f3b798b8e13e))

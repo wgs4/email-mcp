@@ -511,6 +511,19 @@ then re-run `pnpm db:migrate`. Production rollback is a Postgres backup plus a
 forward fix. Run `pnpm db:migrate` after pulling code that adds new
 `migrations/NNN_*.sql` files; the routing tools assume the schema is current.
 
+### Deliver a copy into another mailbox (doveadm over SSH)
+
+`deliver_copy_to_mailbox` copies messages from a configured account into any mailbox on the same
+Dovecot server. The default method runs `doveadm copy` on the mail server over SSH, allowed by one
+narrow sudoers rule (`itdept ALL=(root) NOPASSWD: /usr/bin/doveadm`), so the recipient's password is
+never needed and no message bytes cross the network. Dovecot performs a server-side copy that keeps
+the raw RFC822 message, its INTERNALDATE and its flags; `markUnread=true` removes `\Seen` afterwards.
+An optional `imap_master` method remains for servers without the SSH/doveadm path. The tool is
+registered only when `settings.read_only = false` and at least one method is enabled. Destination
+domains must be in `allowed_domains`; `confirm=false` is a dry run that writes nothing. Server setup,
+the sudoers rule, the configuration block and a worked example are in
+**[docs/deliver-copy-to-mailbox.md](docs/deliver-copy-to-mailbox.md)**.
+
 ### Email Scheduling
 
 The scheduler enables future email delivery with a layered architecture:

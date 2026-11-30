@@ -25,6 +25,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:integration": "vitest run --config vitest.config.integration.ts",
+    "test:integration:dovecot": "vitest run --config vitest.config.dovecot.ts",
     "test:all": "vitest run && vitest run --config vitest.config.integration.ts",
     "spike:uid-expunge": "tsx scripts/spike-uid-expunge.ts",
     "db:migrate": "tsx bin/migrate.ts",

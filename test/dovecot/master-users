@@ -1,0 +1,4 @@
+# Test-only master user. The password is fake and published on purpose.
+# These accounts can log in as any user in the users file below, so this file
+# must never be used on a real server.
+mcpmaster:{PLAIN}master-fake-pass
