@@ -329,6 +329,9 @@ export function assertDoveadmTransport(
       `${context} produced more than ${String(DOVEADM_MAX_OUTPUT_BYTES)} bytes; refusing a partial result`,
     );
   }
+  if (result.exitCode === null) {
+    throw new MoveError(ERROR_KIND.CONNECTION_ERROR, `${context} ended without an exit status`);
+  }
   if (result.exitCode === 255) {
     throw new MoveError(
       ERROR_KIND.SSH_FAILED,
