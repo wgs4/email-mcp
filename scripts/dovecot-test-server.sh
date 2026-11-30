@@ -78,6 +78,11 @@ ensure_test_key() {
 up() {
   ensure_test_key
 
+  # The Docker build context is test/dovecot; copy the canonical wrapper in so
+  # the image can test the optional hardening path. Generated, gitignored.
+  install -m 0755 "${REPO_ROOT}/scripts/email-mcp-doveadm-wrapper.sh" \
+    "${BUILD_CONTEXT}/email-mcp-doveadm-wrapper.sh"
+
   echo "Building ${IMAGE} on Docker context '${DOVECOT_TEST_CONTEXT}'..."
   docker_remote build -t "${IMAGE}" "${BUILD_CONTEXT}"
 

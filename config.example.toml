@@ -142,12 +142,14 @@ tls = true
 # MAILBOX DELIVERY (deliver_copy_to_mailbox, OFF by default)
 # Copies messages from a configured account into any mailbox on the same
 # Dovecot server. The default method runs doveadm over SSH, allowed by the
-# narrow sudoers rule documented in docs/deliver-copy-to-mailbox.md. An
-# optional master-user IMAP method is also shown at the bottom.
+# root-equivalent sudoers rule documented in docs/deliver-copy-to-mailbox.md
+# (doveadm -c/-o can load code as root; protect the SSH key accordingly). An
+# optional hardening wrapper is documented there too. An optional master-user
+# IMAP method is shown at the bottom.
 # ============================================================
 
 # [mailbox_delivery]
-# allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # REQUIRED, non-empty
+# allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # required when enabled
 # max_messages = 50                     # cap per call (1..500)
 # default_method = "doveadm"            # "doveadm" | "imap_master"
 #
@@ -170,6 +172,9 @@ tls = true
 # password_file = "~/.config/email-mcp/master-user.pass"  # first line, trimmed
 # Env EMAIL_MCP_MASTER_PASSWORD overrides password_file.
 # separator = "*"                       # Dovecot auth_master_user_separator
+## Test-only escape hatch: plaintext master login on a loopback/private host.
+## Never enable this against a real mail server.
+# allow_insecure_auth = false
 # [mailbox_delivery.master_user.imap]
 # host = "mail.example.com"
 # port = 993

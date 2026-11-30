@@ -1,16 +1,22 @@
 # `deliver_copy_to_mailbox` — deliver a copy into another mailbox
 
 Copy one or more messages from a configured account into another mailbox on the **same Dovecot
-server**. The default method runs `doveadm copy` on the mail server over SSH, allowed by one narrow
-sudoers rule. The recipient's password is never needed, and no message bytes travel over SSH: Dovecot
-performs a server-side copy, keeping the raw RFC822 message, its flags and its INTERNALDATE.
+server**. The default method runs `doveadm copy` on the mail server over SSH, allowed by one sudoers
+rule. The recipient's password is never needed. Only the SSH control leg carries commands; no message
+bytes travel over it, because Dovecot performs a server-side copy and keeps the raw RFC822 message,
+its flags and its INTERNALDATE.
+
+> **Root-equivalent warning.** `itdept ALL=(root) NOPASSWD: /usr/bin/doveadm` is **equivalent to root**
+> on the mail server for anyone who holds `itdept`'s SSH key. `doveadm` accepts `-c` and `-o`, which
+> can load code as root; the rule is not a sandbox. Keep the key at least as safe as the root
+> password, and see [Optional hardening](#35-optional-hardening-recommended).
 
 An optional master-user IMAP method (`method: "imap_master"`) remains available for servers where
 `doveadm` over SSH is not set up. It is off unless configured and nothing in the primary path depends
 on it.
 
-> **Security.** The doveadm method gives the SSH account the ability to run **any** `doveadm` command
-> as root, which can read or change every mailbox on the server. The optional master user can log in
+> **Security.** The doveadm rule is root-equivalent: the SSH account can run any
+> `doveadm` command as root, and `-c`/`-o` can load code as root. The optional master user can log in
 > as every mailbox over IMAP. Protect the SSH key, keep the domain allowlist tight, and use
 > `confirm: false` (the default) first. See [Security notes](#8-security-notes).
 
@@ -35,7 +41,7 @@ The tool is registered only when `settings.read_only = false` and at least one m
 
 | Property | Behaviour |
 |---|---|
-| Message bytes | doveadm copy is server-side: raw RFC822 is kept, including MIME parts and attachments. |
+| Message bytes | doveadm copy is server-side: raw RFC822 is kept, including MIME parts and attachments. Only commands cross the SSH leg; the message does not. |
 | INTERNALDATE | Kept by Dovecot. |
 | Flags | Dovecot's copy keeps the source flags. With `markUnread: true` (default), `\Seen` is removed after the copy. `\Deleted` is always removed. Custom keywords are kept. |
 | Duplicate check | The destination is searched by `Message-ID`. A hit is `already_present` on a dry run and `duplicate_skipped` on a write. No `Message-ID` means no dedup and a `failed` item with `no_message_id`. |
@@ -54,7 +60,7 @@ optional.
 
 ```toml
 [mailbox_delivery]
-allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # REQUIRED, non-empty
+allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # required when enabled
 max_messages = 50                     # cap per call (1..500)
 default_method = "doveadm"            # "doveadm" | "imap_master"
 
@@ -81,17 +87,18 @@ separator = "*"
 
 | Key | Default | Meaning |
 |---|---|---|
-| `allowed_domains` | — | Exact, lower-cased destination domains. Required and non-empty. No subdomain wildcard. |
+| `allowed_domains` | `[]` | Exact, lower-cased destination domains. Required and non-empty when a method is enabled. No subdomain wildcard. |
 | `max_messages` | `50` | Maximum messages per call. Values above 500 are rejected by config validation. |
 | `default_method` | `doveadm` | Method used when the caller omits `method`. Must name an enabled method. |
 | `doveadm.enabled` | `false` | Enables the doveadm-over-SSH method. |
-| `doveadm.ssh_host` | — | SSH destination, either an `ssh_config` alias or `user@host`. |
+| `doveadm.ssh_host` | `mailserver` | SSH destination, either an `ssh_config` alias or `user@host`. |
 | `doveadm.ssh_port` | — | Optional SSH port. Omit to let `ssh_config` (or 22) decide. |
 | `doveadm.doveadm_path` | `/usr/bin/doveadm` | Absolute path to `doveadm`; must match the sudoers rule exactly. |
 | `doveadm.connect_timeout_seconds` | `10` | SSH connect timeout. |
 | `doveadm.command_timeout_seconds` | `60` | Per-command wall-clock timeout. |
 | `doveadm.identity_file` | — | Optional SSH identity file. The loader expands `~`; must resolve to an absolute path. |
 | `doveadm.source_users` | `{}` | Map of configured source account name to its Dovecot login name, when different. |
+| `master_user.allow_insecure_auth` | `false` | Test-only: allow a plaintext master login on a loopback/private host. Never for production. |
 | `master_user.*` | disabled | Optional IMAP master-user method; see [section 6](#6-optional-master-user-imap-method). |
 
 ### Input
@@ -167,7 +174,44 @@ sudo -n /usr/bin/doveadm user '*' | head -3
 If that prints mail users, the rule works. If it asks for a password or says `sudo: a password is
 required`, the rule is missing, the path is different, or the file mode is wrong.
 
-### 3.3 Remove the rule
+### 3.3 Optional hardening (recommended)
+
+Replace the raw rule with a root-owned wrapper that accepts only the five subcommand shapes this
+tool builds and refuses every other option. Ship the wrapper from this repo at
+`scripts/email-mcp-doveadm-wrapper.sh`.
+
+```bash
+sudo install -o root -g root -m 0755 \
+  scripts/email-mcp-doveadm-wrapper.sh /usr/local/sbin/email-mcp-doveadm
+```
+
+Then use this sudoers line instead of the raw one:
+
+```text
+itdept ALL=(root) NOPASSWD: /usr/local/sbin/email-mcp-doveadm
+```
+
+and set:
+
+```toml
+[mailbox_delivery.doveadm]
+doveadm_path = "/usr/local/sbin/email-mcp-doveadm"
+```
+
+The wrapper rejects `-c`, `-o` and every other option-shaped argument outside the exact shapes the
+tool sends. It does not make `doveadm` itself safe for arbitrary input; it restricts what the SSH
+account can ask sudo to run. Validate it with `visudo -cf` exactly as above.
+
+### 3.4 What the rule allows
+
+**The rule is equivalent to root.** Only the binary path is restricted. `itdept` may run any
+`doveadm` command as root, and `doveadm` accepts `-c` (config file) and `-o` (setting override),
+which can load code as root (`-o mail_plugin_dir=... -o mail_plugins=...` is the classic example).
+`doveadm` can also read, copy, flag, move and delete messages in every mailbox on the server.
+Protect `itdept`'s SSH key as carefully as the root password. Key login only is configured on the
+test server; do the same on the real host.
+
+### 3.5 Remove the rule
 
 ```bash
 sudo rm /etc/sudoers.d/email-mcp-doveadm
@@ -176,41 +220,48 @@ sudo -n /usr/bin/doveadm user '*'   # must now fail
 
 Removing the rule does not touch any mail. It only removes the delivery path.
 
-### 3.4 What the rule allows
-
-The line is narrow in **path** but broad in **subcommand**: `itdept` may run any `doveadm` command as
-root. `doveadm` can read, copy, flag, move and delete messages in every mailbox on the server, and can
-change mailbox state. Protect `itdept`'s SSH key as carefully as a mail-admin credential. Key login
-only is configured on the test server; do the same on the real host.
-
----
-
 ## 4. How the doveadm method works
 
-1. Resolve the source UIDs (direct UIDs, or `UID SEARCH` in the source mailbox) and FETCH each source
-   message read-only over IMAP: raw bytes, flags, INTERNALDATE, envelope and size.
-2. **Source check:** `doveadm fetch -u '<srcUser>' 'hdr.message-id' mailbox '<srcMailbox>' uid '<uid>'`.
-   The returned Message-ID must equal the one IMAP returned. A mismatch or empty result is a per-item
-   `source_mismatch`, usually because the source account is not on this server or `source_users` is
-   wrong.
+1. Resolve the source UIDs (direct UIDs, or `UID SEARCH` in the source mailbox) together with the
+   source mailbox's UIDVALIDITY. Fetch each source message read-only over IMAP: flags, INTERNALDATE,
+   envelope and size. The doveadm path does not fetch the raw body; the optional `imap_master` path
+   does, because it APPENDs it.
+2. **Source check:** `doveadm fetch -u '<srcUser>' 'hdr.message-id' mailbox '<srcMailbox>' uid '<uid>'
+   header 'Message-ID' '<msgid>'`. The query is bound to both the UID and the verified Message-ID, so
+   a reused UID cannot select replacement mail. The returned Message-ID must equal the one IMAP
+   returned. A mismatch or empty result is a per-item `source_mismatch`, usually because the source
+   account is not on this server or `source_users` is wrong.
 3. **Destination check:** `doveadm mailbox status -u '<dest>' messages '<destMailbox>'`.
    - exit 67 / "User doesn't exist" → `dest_user_not_found` (call-level);
    - any other non-zero exit (for example 68 / "Mailbox doesn't exist") →
      `dest_mailbox_not_found` (call-level, nothing written).
 4. **Dedup:** `doveadm search -u '<dest>' mailbox '<destMailbox>' header 'Message-ID' '<msgid>'`.
-   Dovecot prints one line per hit as `<mailbox-guid> <uid>`; the UID is the last token. Any hit is
-   `already_present` (dry run) or `duplicate_skipped` (confirm).
+   Dovecot prints one line per hit as `<mailbox-guid> <uid>`; the UID is the last token. HEADER
+   search is a case-insensitive substring, so every candidate UID is then
+   `doveadm fetch -u '<dest>' 'hdr.message-id' mailbox '<destMailbox>' uid '<candidate>'` and compared
+   exactly. Only exact Message-ID matches count. An exact match is `already_present` (dry run) or
+   `duplicate_skipped` (confirm).
 5. **Copy (confirm only):**
-   `doveadm copy -u '<dest>' '<destMailbox>' user '<srcUser>' mailbox '<srcMailbox>' uid '<uid>'`.
-   Dovecot keeps the raw bytes, flags and INTERNALDATE.
-6. **Find the new UID:** repeat step 4 and take the highest UID.
+   `doveadm copy -u '<dest>' '<destMailbox>' user '<srcUser>' mailbox '<srcMailbox>' uid '<uid>'
+   header 'Message-ID' '<msgid>'`. The copy query is bound to the verified Message-ID, so a reused UID
+   cannot copy a different message. Dovecot keeps the raw bytes, flags and INTERNALDATE.
+6. **Find the new UID:** repeat the exact search from step 4 and subtract the pre-copy set. Exactly one
+   new UID is required. Zero or multiple new UIDs produce the item warning `dest_uid_ambiguous` and the
+   tool does not touch the flags of an ambiguous UID.
 7. **Unread (confirm, `markUnread`):** `doveadm flags remove -u '<dest>' '\Seen' mailbox
    '<destMailbox>' uid '<destUid>'`. `\Deleted` is removed too. With `markUnread: false`, the copied
-   flags are left alone.
+   flags are left alone. A flag failure is the warning `unread_flag_failed`, not a lost copy.
 
-Every remote argument is single-quoted; arguments containing NUL, CR or LF are refused. The only
-subcommands the tool will run are `fetch`, `search`, `copy`, `flags` and `mailbox`. Message bytes are
-never sent over SSH in this version.
+Every remote argument is single-quoted; arguments containing NUL, CR or LF are refused, as are
+option-shaped values (a mailbox or user starting with `-`). Every command places `--` after its
+options (the Dovecot 2.3 test server accepts this for all five subcommands). The only subcommands the
+tool will run are `fetch`, `search`, `copy`, `flags` and `mailbox`. Only the SSH control leg carries
+commands; no message bytes travel over it in this version.
+
+A per-destination in-process mutex serializes dedup → copy → discovery → flags, so two concurrent
+calls to the same mailbox cannot both copy the same message. A transport failure mid-batch returns the
+results and audit lines gathered so far plus the call-level `error_kind`; the remaining items are
+`failed` with `not_attempted`.
 
 A dry run performs steps 1-4 (including the source check, destination check and dedup search) and
 issues no `copy` or `flags` commands.
@@ -224,12 +275,17 @@ issues no `copy` or `flags` commands.
 | `dest_domain_not_allowed` | The destination domain is not in `allowed_domains`. |
 | `sudo_denied` | The SSH user could not run the sudoers rule; add the exact line from section 3. |
 | `ssh_failed` | SSH itself failed (connection, host key, key, port). |
+| `source_changed` | The source mailbox's UIDVALIDITY changed between UID resolution and FETCH. |
 | `source_mismatch` | `doveadm fetch` did not return the same Message-ID as IMAP; check `source_users`. |
+| `source_mailbox_invalid`, `dest_mailbox_invalid` | Empty/wildcard mailbox name, or one starting with `-`. |
+| `source_user_invalid` | A doveadm user value starts with `-`. |
+| `not_attempted` | The item was not processed because an earlier transport failure aborted the batch. |
 | `no_message_id` | The source message has no usable Message-ID; doveadm cannot dedup or find the copy. |
 | `dest_mailbox_not_found` | The destination mailbox does not exist (doveadm exit 68). |
 | `dest_user_not_found` | The destination user does not exist (doveadm exit 67). |
 | `too_many_messages` | More UIDs than `max_messages`; nothing was written. |
 | `no_selection` | Neither `emailIds` nor `search` was provided, or both were. |
+| `master_insecure_transport` | Optional IMAP method: plaintext login is refused (set TLS/STARTTLS or the test opt-in). |
 | `master_password_missing`, `master_password_file_insecure`, `master_login_failed` | Optional IMAP method only. |
 
 Per-message failures use `status: "failed"` with the same `error_kind` on the item.
@@ -328,6 +384,12 @@ The password is resolved at call time: `EMAIL_MCP_MASTER_PASSWORD` first, otherw
 permission bits is `master_password_file_insecure`. The password is never stored in `AppConfig`, never
 logged and never returned.
 
+The login must use TLS (`tls = true`) or mandatory STARTTLS (`tls = false`, `starttls = true`).
+A plaintext login is refused with `master_insecure_transport` unless `allow_insecure_auth = true`
+and the host is loopback/private; that flag exists only for the disposable test server. Setting
+`starttls = true` makes STARTTLS mandatory (ImapFlow `doSTARTTLS`), so the login fails before the
+password is sent if the server does not offer it.
+
 ### Server setup
 
 The server needs a master passdb pointing at `/etc/dovecot/vmail/master-users`, with `master = yes`,
@@ -395,7 +457,7 @@ to:
 ~/.local/share/email-mcp/audit.log
 ```
 
-Each line records the operation, method, source account, source mailbox, source UID, Message-ID,
+Each line records the operation, source account, source mailbox, source UID, Message-ID,
 destination address, destination mailbox, status and destination UID. It does **not** record the
 subject, body, attachments, SSH key or any password. A dry run writes one summary line with
 `dry_run: true` and the count. Audit failure is reported as an `audit_log_skipped` warning and never
@@ -405,9 +467,10 @@ fails the copy.
 
 ## 8. Security notes
 
-- **The doveadm rule is powerful.** It lets `itdept` run any `doveadm` command as root, which can read
-  or change every mailbox on the server. Keep the rule to the exact line above; do not add `ALL`,
-  wildcards or a shell. Protect the SSH private key; use key-only login and no password.
+- **The doveadm rule is root-equivalent.** It lets `itdept` run any `doveadm` command as root, and
+  `doveadm -c`/`-o` can load code as root. It can read or change every mailbox on the server. Use the
+  optional wrapper from section 3.5 if you need a tighter sudo surface. Protect the SSH private key;
+  use key-only login and no password.
 - **The optional master user is also server-wide.** Its password authenticates as any user on the
   server. Keep it in a mode-600 file or the environment, use a dedicated account, and rotate it.
 - **The domain allowlist is the app-level guard.** `allowed_domains` is exact and required; there is no
@@ -425,8 +488,9 @@ fails the copy.
 ## 9. Follow-up: `doveadm save` (not built)
 
 A future extension could use `doveadm save` to create messages without a source mailbox. It is not
-built because it would send message bytes over SSH, which this version deliberately avoids. The
-current design keeps the source read-only over IMAP and lets Dovecot copy server-side. Revisit it only
+built because it would send message bytes over SSH, which this version deliberately avoids. Only the
+SSH control leg carries commands; the source is read read-only over IMAP and Dovecot copies
+server-side. Revisit it only
 if a caller needs to inject a message that is not already in a mailbox on the server.
 
 ---
@@ -456,5 +520,6 @@ JUnit and JSON output land in `reports/dovecot-results.xml` and `reports/dovecot
 The container publishes only `192.168.1.196:31143` and `192.168.1.196:31022`. The image is Debian
 bookworm with Dovecot 2.3.19: the official `dovecot/dovecot:2.3.21` image is bullseye-based and its
 security archive no longer serves the `openssh-server` and `sudo` packages apt needs. The doveadm
-behaviour the tests rely on is the 2.3 series behaviour. `itdept` has the narrow sudoers rule;
-`nosudo` has the same key and no rule (the negative control).
+behaviour the tests rely on is the 2.3 series behaviour. `itdept` has the raw root-equivalent rule;
+`wrapped` has only the optional wrapper rule; `nosudo` has the same key and no rule (the negative
+control).
