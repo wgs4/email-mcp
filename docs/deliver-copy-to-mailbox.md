@@ -226,11 +226,13 @@ Removing the rule does not touch any mail. It only removes the delivery path.
    source mailbox's UIDVALIDITY. Fetch each source message read-only over IMAP: flags, INTERNALDATE,
    envelope and size. The doveadm path does not fetch the raw body; the optional `imap_master` path
    does, because it APPENDs it.
-2. **Source check:** `doveadm fetch -u '<srcUser>' 'hdr.message-id' mailbox '<srcMailbox>' uid '<uid>'
-   header 'Message-ID' '<msgid>'`. The query is bound to both the UID and the verified Message-ID, so
-   a reused UID cannot select replacement mail. The returned Message-ID must equal the one IMAP
-   returned. A mismatch or empty result is a per-item `source_mismatch`, usually because the source
-   account is not on this server or `source_users` is wrong.
+2. **Source check:** `doveadm fetch -u '<srcUser>' 'guid hdr.message-id' mailbox '<srcMailbox>' uid
+   '<uid>'`. The Message-ID must equal the one IMAP returned; the immutable Dovecot message GUID is
+   retained for the COPY. A mismatch or empty result is a per-item `source_mismatch`, usually because
+   the source account is not on this server or `source_users` is wrong. A missing/invalid GUID is
+   refused rather than falling back to a weaker UID-only copy. GUIDs are validated before use:
+   pure hex (mdbox/other backends) or Dovecot's maildir GUID syntax (hex component plus `S=`/`W=`
+   sizes); anything else is refused.
 3. **Destination check:** `doveadm mailbox status -u '<dest>' messages '<destMailbox>'`.
    - exit 67 / "User doesn't exist" → `dest_user_not_found` (call-level);
    - any other non-zero exit (for example 68 / "Mailbox doesn't exist") →
@@ -239,18 +241,27 @@ Removing the rule does not touch any mail. It only removes the delivery path.
    Dovecot prints one line per hit as `<mailbox-guid> <uid>`; the UID is the last token. HEADER
    search is a case-insensitive substring, so every candidate UID is then
    `doveadm fetch -u '<dest>' 'hdr.message-id' mailbox '<destMailbox>' uid '<candidate>'` and compared
-   exactly. Only exact Message-ID matches count. An exact match is `already_present` (dry run) or
-   `duplicate_skipped` (confirm).
+   exactly. Only exact Message-ID matches count. A candidate that cannot be read makes the verification
+   inconclusive (`dedup_inconclusive`) and nothing is written; only a candidate confirmed gone is
+   skipped. An exact match is `already_present` (dry run) or `duplicate_skipped` (confirm).
 5. **Copy (confirm only):**
    `doveadm copy -u '<dest>' '<destMailbox>' user '<srcUser>' mailbox '<srcMailbox>' uid '<uid>'
-   header 'Message-ID' '<msgid>'`. The copy query is bound to the verified Message-ID, so a reused UID
-   cannot copy a different message. Dovecot keeps the raw bytes, flags and INTERNALDATE.
+   guid '<guid>'`. The copy predicate is bound to the verified GUID, not the searchable Message-ID, so
+   a reused UID cannot copy replacement mail. Dovecot keeps the raw bytes, flags and INTERNALDATE.
+5a. **Verify the source did not change:** re-read `guid hdr.message-id` by UID and compare both with
+   the values used for COPY. A changed GUID/Message-ID is an item failure `source_changed`; the
+   GUID-bound copy selected nothing.
 6. **Find the new UID:** repeat the exact search from step 4 and subtract the pre-copy set. Exactly one
    new UID is required. Zero or multiple new UIDs produce the item warning `dest_uid_ambiguous` and the
    tool does not touch the flags of an ambiguous UID.
 7. **Unread (confirm, `markUnread`):** `doveadm flags remove -u '<dest>' '\Seen' mailbox
    '<destMailbox>' uid '<destUid>'`. `\Deleted` is removed too. With `markUnread: false`, the copied
    flags are left alone. A flag failure is the warning `unread_flag_failed`, not a lost copy.
+
+Dovecot treats the root mailbox name `INBOX` case-insensitively. The tool canonicalizes any spelling
+of `INBOX` to `INBOX` before using it in the destination mutex key and in every command; other mailbox
+names keep their case.
+
 
 Every remote argument is single-quoted; arguments containing NUL, CR or LF are refused, as are
 option-shaped values (a mailbox or user starting with `-`). Every command places `--` after its
@@ -260,33 +271,37 @@ commands; no message bytes travel over it in this version.
 
 A per-destination in-process mutex serializes dedup → copy → discovery → flags, so two concurrent
 calls to the same mailbox cannot both copy the same message. A transport failure mid-batch returns the
-results and audit lines gathered so far plus the call-level `error_kind`; the remaining items are
-`failed` with `not_attempted`.
+results and audit lines gathered so far plus the call-level `error_kind`. If the failure happened
+during or after COPY/APPEND was sent, the current item is `failed` with `delivery_outcome_unknown`
+(its audit line says the outcome is unknown); only untouched trailing items are `failed` with
+`not_attempted`.
 
 A dry run performs steps 1-4 (including the source check, destination check and dedup search) and
 issues no `copy` or `flags` commands.
 
 ### Error kinds
 
-| `error_kind` | Meaning |
-|---|---|
-| `method_not_enabled` | The requested method is not enabled in `[mailbox_delivery]`. |
-| `dest_address_invalid` | `destAddress` is not a plain `local@domain` address. |
-| `dest_domain_not_allowed` | The destination domain is not in `allowed_domains`. |
-| `sudo_denied` | The SSH user could not run the sudoers rule; add the exact line from section 3. |
-| `ssh_failed` | SSH itself failed (connection, host key, key, port). |
-| `source_changed` | The source mailbox's UIDVALIDITY changed between UID resolution and FETCH. |
-| `source_mismatch` | `doveadm fetch` did not return the same Message-ID as IMAP; check `source_users`. |
-| `source_mailbox_invalid`, `dest_mailbox_invalid` | Empty/wildcard mailbox name, or one starting with `-`. |
-| `source_user_invalid` | A doveadm user value starts with `-`. |
-| `not_attempted` | The item was not processed because an earlier transport failure aborted the batch. |
-| `no_message_id` | The source message has no usable Message-ID; doveadm cannot dedup or find the copy. |
-| `dest_mailbox_not_found` | The destination mailbox does not exist (doveadm exit 68). |
-| `dest_user_not_found` | The destination user does not exist (doveadm exit 67). |
-| `too_many_messages` | More UIDs than `max_messages`; nothing was written. |
-| `no_selection` | Neither `emailIds` nor `search` was provided, or both were. |
-| `master_insecure_transport` | Optional IMAP method: plaintext login is refused (set TLS/STARTTLS or the test opt-in). |
-| `master_password_missing`, `master_password_file_insecure`, `master_login_failed` | Optional IMAP method only. |
+| `error_kind` | Meaning | What to do |
+|---|---|---|
+| `method_not_enabled` | The requested method is not enabled in `[mailbox_delivery]`. | Enable it or pick an enabled `method`. |
+| `dest_address_invalid` | `destAddress` is not a plain `local@domain` address. | Correct the address. |
+| `dest_domain_not_allowed` | The destination domain is not in `allowed_domains`. | Add the exact domain or choose another recipient. |
+| `sudo_denied` | The SSH user could not run the sudoers rule. | Add the exact line from section 3 (or the wrapper rule). |
+| `ssh_failed` | SSH itself failed (connection, host key, key, port). | Check ssh_host/port/key/known_hosts. |
+| `source_changed` | UIDVALIDITY or the message GUID changed while the operation ran. | Retry; the GUID-bound copy selected nothing. |
+| `source_mismatch` | `doveadm fetch` did not return the same Message-ID/usable GUID as IMAP. | Check `source_users` and that the source is on this server. |
+| `source_mailbox_invalid`, `dest_mailbox_invalid` | Empty/wildcard mailbox name, or one starting with `-`. | Use a normal mailbox name. |
+| `source_user_invalid` | A doveadm user value starts with `-`. | Fix the configured login name. |
+| `dedup_inconclusive` | A HEADER candidate could not be read, so "no duplicate" is unproven. | Nothing was written; retry once the server is reachable. |
+| `delivery_outcome_unknown` | COPY/APPEND may have reached the server but no exit status was received. | **Run a dry run.** It reports `already_present` if the copy landed; do not blindly retry confirm. |
+| `not_attempted` | The item was not processed because an earlier transport failure aborted the batch. | Retry after the transport problem is fixed. |
+| `no_message_id` | The source message has no usable Message-ID. | Use a message with a valid Message-ID (doveadm cannot dedup or discover it). |
+| `dest_mailbox_not_found` | The destination mailbox does not exist (doveadm exit 68). | Create it or choose an existing mailbox. |
+| `dest_user_not_found` | The destination user does not exist (doveadm exit 67). | Check the address/domain. |
+| `too_many_messages` | More UIDs than `max_messages`; nothing was written. | Narrow the selection or raise `max_messages`. |
+| `no_selection` | Neither `emailIds` nor `search` was provided, or both were. | Provide exactly one. |
+| `master_insecure_transport` | Optional IMAP method: plaintext login is refused. | Set TLS/STARTTLS; `allow_insecure_auth` is test-only. |
+| `master_password_missing`, `master_password_file_insecure`, `master_login_failed` | Optional IMAP method only. | Fix the master-user credential/setup. |
 
 Per-message failures use `status: "failed"` with the same `error_kind` on the item.
 
