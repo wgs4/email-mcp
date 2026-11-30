@@ -17,6 +17,7 @@ import {
   buildDoveadmCommand,
   buildDoveadmSshArgs,
   DOVEADM_MAX_OUTPUT_BYTES,
+  destinationLockKey,
   extractDoveadmGuid,
   extractDoveadmMessageId,
   isUsableDoveadmGuid,
@@ -401,6 +402,23 @@ describe('buildDoveadmSshArgs', () => {
   });
 });
 
+describe('destinationLockKey', () => {
+  it('normalizes bare/leading INBOX case-insensitively and preserves the rest', () => {
+    expect(destinationLockKey('bob@example.com', 'inbox')).toBe(
+      destinationLockKey('bob@example.com', 'INBOX'),
+    );
+    expect(destinationLockKey('bob@example.com', 'inbox/Sub')).toBe(
+      destinationLockKey('bob@example.com', 'INBOX/Sub'),
+    );
+    expect(destinationLockKey('bob@example.com', 'inbox.Archive')).toBe(
+      destinationLockKey('bob@example.com', 'INBOX.Archive'),
+    );
+    expect(destinationLockKey('BOB@example.com', 'INBOX')).toBe(
+      destinationLockKey('bob@example.com', 'INBOX'),
+    );
+  });
+});
+
 describe('doveadm output helpers', () => {
   it('validates Message-ID shape', () => {
     expect(isUsableMessageId(MESSAGE_ID)).toBe(true);
@@ -415,12 +433,23 @@ describe('doveadm output helpers', () => {
     expect(extractDoveadmMessageId('hdr.message-id: NIL')).toBeNull();
   });
 
-  it('extracts and validates both Dovecot GUID forms', () => {
+  it('extracts GUIDs and accepts every realistic maildir/hostname form', () => {
     const output = `guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}\n`;
     expect(extractDoveadmGuid(output)).toBe(TEST_GUID);
-    expect(isUsableDoveadmGuid(TEST_GUID)).toBe(true);
-    expect(isUsableDoveadmGuid('0123456789abcdef0123456789abcdef')).toBe(true);
+
+    const valid = [
+      '0123456789abcdef0123456789abcdef',
+      '1764512345.M123456P7890.mail,S=1234,W=1260',
+      '1764512345.M123456P7890.wgs-mail01,S=1234,W=1260',
+      '1764512345.V801I1a2bM123456.mail.example.com,S=99',
+    ];
+    for (const guid of valid) {
+      expect(isUsableDoveadmGuid(guid)).toBe(true);
+    }
+
+    expect(isUsableDoveadmGuid('-leading-dash')).toBe(false);
     expect(isUsableDoveadmGuid('not a guid')).toBe(false);
+    expect(isUsableDoveadmGuid('bad"guid')).toBe(false);
     expect(isUsableDoveadmGuid('bad;guid')).toBe(false);
     expect(isUsableDoveadmGuid(null)).toBe(false);
   });
@@ -530,8 +559,8 @@ describe('MailboxDeliverer doveadm method', () => {
     expect(auditLog.mock.calls[0][2]).toMatchObject({
       source_uid: 5,
       status: 'copied',
-      // Audit happens immediately after COPY, before UID discovery.
-      dest_uid: null,
+      // Audit happens after the destination diff decides one new UID.
+      dest_uid: 900,
     });
   });
 
@@ -747,7 +776,38 @@ describe('MailboxDeliverer doveadm method', () => {
     ]);
   });
 
-  it('reports copied with dest_uid_ambiguous when the post-copy search finds nothing', async () => {
+  it('still reports copied and removes Seen when the source vanishes after COPY', async () => {
+    let sourceFetches = 0;
+    let searches = 0;
+    const { deliverer, calls } = makeDeliverer((subcommand, args) => {
+      if (subcommand === 'mailbox') return ok();
+      if (subcommand === 'fetch') {
+        if (args[1] === 'alice@test.local') {
+          sourceFetches += 1;
+          return sourceFetches === 1
+            ? ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`)
+            : ok(''); // source expunged right after COPY
+        }
+        return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
+      }
+      if (subcommand === 'search') {
+        searches += 1;
+        return searches === 1 ? ok('') : ok('900');
+      }
+      return ok();
+    });
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('copied');
+    expect(r.results[0].dest_uid).toBe(900);
+    expect(calls.some((c) => c.subcommand === 'flags')).toBe(true);
+    expect(calls.find((c) => c.subcommand === 'flags')?.args).toContain('\\Seen');
+    expect(auditLog).toHaveBeenCalledTimes(1);
+    expect(auditLog.mock.calls[0][2]).toMatchObject({ status: 'copied', dest_uid: 900 });
+  });
+
+  it('fails copy_selected_nothing when the destination diff is empty', async () => {
     let searchCount = 0;
     const { deliverer } = makeDeliverer(
       happyPath({
@@ -760,9 +820,10 @@ describe('MailboxDeliverer doveadm method', () => {
 
     const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
 
-    expect(r.results[0].status).toBe('copied');
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.COPY_SELECTED_NOTHING);
     expect(r.results[0].dest_uid).toBeNull();
-    expect(r.results[0].warnings.map((w) => w.kind)).toContain(WARNING_KIND.DEST_UID_AMBIGUOUS);
+    expect(auditLog).toHaveBeenCalledTimes(1);
   });
 
   it('maps a runner-thrown MaildirRemoteError to the matching kind', async () => {
@@ -912,7 +973,7 @@ describe('MailboxDeliverer doveadm method', () => {
     expect(auditLog).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps a copied item when post-copy discovery times out', async () => {
+  it('reports delivery_outcome_unknown when the post-copy destination search times out', async () => {
     let searches = 0;
     const { deliverer, calls } = makeDeliverer((subcommand) => {
       if (subcommand === 'mailbox') return ok();
@@ -928,9 +989,8 @@ describe('MailboxDeliverer doveadm method', () => {
 
     const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
 
-    expect(r.results[0].status).toBe('copied');
-    expect(r.results[0].dest_uid).toBeNull();
-    expect(r.results[0].warnings.map((w) => w.kind)).toContain(WARNING_KIND.DEST_UID_UNKNOWN);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN);
     expect(calls.some((c) => c.subcommand === 'flags')).toBe(false);
     expect(auditLog).toHaveBeenCalledTimes(1);
   });
@@ -1076,24 +1136,24 @@ describe('MailboxDeliverer doveadm method', () => {
   });
 
   it('skips a candidate confirmed gone and proceeds with the copy', async () => {
+    let searches = 0;
     const { deliverer } = makeDeliverer((subcommand, args) => {
       if (subcommand === 'mailbox') return ok();
       if (subcommand === 'fetch') {
-        if (args[1] === 'alice@test.local') {
+        if (args[1] === 'alice@test.local' || Number(args[7]) === 900) {
           return ok(`guid: ${TEST_GUID}\nhdr.message-id: ${MESSAGE_ID}`);
         }
         return ok(''); // candidate disappeared between SEARCH and FETCH
       }
       if (subcommand === 'search') {
-        return ok('432');
+        searches += 1;
+        return searches === 1 ? ok('432') : ok('900');
       }
       return ok();
     });
 
     const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
 
-    // The pre-copy dedup skips the vanished candidate, copies, then post-copy
-    // discovery sees the new UID from the search mock (432) as a new match.
     expect(r.results[0].status).toBe('copied');
   });
 

@@ -57,13 +57,14 @@ const DOVEADM_PATH_RE = /^\/[A-Za-z0-9._/-]+$/;
 const MESSAGE_ID_RE = /^<[^<>\s]{1,995}>$/;
 const MESSAGE_ID_EXTRACT_RE = /<[^<>\s]{1,995}>/;
 /**
- * Dovecot message GUIDs are 128-bit hex on some backends, but maildir emits
- * its filename-based GUID (hex component plus S/W sizes). Both are immutable
- * for the lifetime of the message; anything else is refused as a command
- * argument.
+ * Dovecot message GUIDs vary by backend/hostname: pure hex on some, and the
+ * maildir filename form on others (`<time>.M<usec>P<pid>.<hostname>,S=..,W=..`,
+ * where the hostname can be `mail`, `wgs-mail01`, `mail.example.com`, or a
+ * Postfix-style `V...` token). The value is only ever passed as a quoted,
+ * `--`-guarded search argument, so the safe rule is a conservative character
+ * set: no leading `-`, no whitespace/control/quote characters.
  */
-const GUID_HEX_RE = /^[0-9a-fA-F]{16,128}$/;
-const GUID_MAILDIR_RE = /^[0-9]{9,12}\.M[0-9]+P[0-9]+\.[0-9a-fA-F]+(?:,S=[0-9]+)?(?:,W=[0-9]+)?$/;
+const GUID_RE = /^[A-Za-z0-9][A-Za-z0-9._,=:+-]{0,254}$/;
 const STDERR_CAP = 64 * 1024;
 const KILL_GRACE_MS = 2000;
 
@@ -83,7 +84,7 @@ export function isDoveadmSubcommand(value: string): value is DoveadmSubcommand {
 }
 
 export function isUsableDoveadmGuid(guid: string | null | undefined): guid is string {
-  return typeof guid === 'string' && (GUID_HEX_RE.test(guid) || GUID_MAILDIR_RE.test(guid));
+  return typeof guid === 'string' && GUID_RE.test(guid);
 }
 
 function assertDoveadmPath(doveadmPath: string): void {
@@ -801,74 +802,83 @@ async function deliverOneDoveadm(
         return failed;
       }
 
-      // 3a. Re-read the source identity. If the UID was reused for different
-      // mail while COPY ran, the copy predicate matches nothing and this
-      // reports source_changed instead of a false success.
-      let recheck: RemoteRunResult;
+      // 3a. Re-read the source identity. This only explains a zero
+      // destination diff; the decision itself comes from the destination.
+      let sourceChanged = false;
       try {
-        recheck = await runDoveadm(
+        const recheck = await runDoveadm(
           params.runner,
           params.config,
           'fetch',
           fetchGuidArgs(params.sourceUser, params.sourceMailbox, uid),
           params.timeoutMs,
         );
-      } catch (err) {
-        if (err instanceof DoveadmTransportError && err.kind !== ERROR_KIND.SUDO_DENIED) {
-          throw new MoveError(
-            ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
-            `COPY was acknowledged but the source identity could not be re-verified: ${err.message}`,
-          );
+        const recheckGuid = extractDoveadmGuid(recheck.stdout);
+        const recheckMessageId = extractDoveadmMessageId(recheck.stdout);
+        if (
+          isUnknownDoveadmUser(recheck) ||
+          recheck.exitCode !== 0 ||
+          recheckGuid !== sourceGuid ||
+          recheckMessageId !== messageId
+        ) {
+          sourceChanged = true;
         }
-        throw err;
+      } catch {
+        // A failed re-check is "unknown", not "changed"; only a completed
+        // re-check that differs explains a zero destination diff.
+        sourceChanged = false;
       }
-      const recheckGuid = extractDoveadmGuid(recheck.stdout);
-      const recheckMessageId = extractDoveadmMessageId(recheck.stdout);
-      if (
-        isUnknownDoveadmUser(recheck) ||
-        recheck.exitCode !== 0 ||
-        recheckGuid !== sourceGuid ||
-        recheckMessageId !== messageId
-      ) {
+
+      // 3b. Decide from the destination: exact UIDs after minus before.
+      let after: number[];
+      try {
+        after = await exactDestinationUids(params, messageId);
+      } catch (err) {
+        const mapped =
+          err instanceof MoveError ? err : toMoveError(err, 'doveadm search', params.config);
+        throw new MoveError(
+          ERROR_KIND.DELIVERY_OUTCOME_UNKNOWN,
+          `COPY was acknowledged but the destination outcome could not be determined: ${mapped.message}`,
+        );
+      }
+      const added = after.filter((candidate) => !existing.includes(candidate));
+
+      if (added.length === 0) {
         const failed = itemFailed(
           item,
-          ERROR_KIND.SOURCE_CHANGED,
-          `source message changed during COPY (guid ${sourceGuid} -> ${recheckGuid ?? '(none)'}); ` +
-            'the GUID-bound copy selected nothing',
+          sourceChanged ? ERROR_KIND.SOURCE_CHANGED : ERROR_KIND.COPY_SELECTED_NOTHING,
+          sourceChanged
+            ? `source message changed during COPY (guid ${sourceGuid}); no new destination copy was found`
+            : 'COPY exited 0 but no new exact destination UID appeared; the source identity is unchanged',
         );
         await params.onResult?.(failed);
         return failed;
       }
 
-      // 4. The copy landed and the source identity is unchanged. Audit it now,
-      // before discovery/flags can fail.
-      const provisional = itemResult(item, 'copied', null, []);
-      await params.onResult?.(provisional);
+      const ambiguous = added.length > 1;
+      const provisional = itemResult(
+        item,
+        'copied',
+        ambiguous ? null : added[0],
+        ambiguous
+          ? [
+              {
+                kind: WARNING_KIND.DEST_UID_AMBIGUOUS,
+                message:
+                  `post-copy search found ${String(added.length)} new exact matches; ` +
+                  'refusing to change flags on an ambiguous UID',
+              },
+            ]
+          : [],
+      );
 
-      // 5. Discover the new UID as the exact set difference.
-      let destUid: number | null = null;
-      try {
-        const after = await exactDestinationUids(params, messageId);
-        const added = after.filter((candidate) => !existing.includes(candidate));
-        if (added.length === 1) {
-          [destUid] = added;
-          provisional.dest_uid = destUid;
-        } else {
-          provisional.warnings.push({
-            kind: WARNING_KIND.DEST_UID_AMBIGUOUS,
-            message:
-              `post-copy search found ${String(added.length)} new exact matches; ` +
-              'refusing to change flags on an ambiguous UID',
-          });
-        }
-      } catch (err) {
-        const mapped =
-          err instanceof MoveError ? err : toMoveError(err, 'doveadm search', params.config);
-        provisional.warnings.push({
-          kind: WARNING_KIND.DEST_UID_UNKNOWN,
-          message: `copy succeeded but the new UID could not be determined: ${mapped.message}`,
-        });
+      // Audit after the destination decision. Transport loss before this point
+      // is delivery_outcome_unknown; after it, the item is genuinely copied.
+      await params.onResult?.(provisional);
+      if (ambiguous) {
+        return provisional;
       }
+      const destUid = added[0];
 
       // 6. Unread flags only when the UID is unambiguous.
       if (destUid !== null) {

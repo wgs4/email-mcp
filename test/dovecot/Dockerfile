@@ -50,6 +50,9 @@ COPY .keys/id_ed25519.pub /tmp/email-mcp-dovecot.pub
 COPY email-mcp-doveadm-wrapper.sh /usr/local/sbin/email-mcp-doveadm
 RUN chmod 0755 /usr/local/sbin/email-mcp-doveadm \
     && chown root:root /usr/local/sbin/email-mcp-doveadm \
+    && printf '%s\n' 'test.local' > /etc/email-mcp-doveadm.domains \
+    && chown root:root /etc/email-mcp-doveadm.domains \
+    && chmod 0644 /etc/email-mcp-doveadm.domains \
     && for user in itdept wrapped nosudo; do \
         install -d -m 0700 -o "${user}" -g "${user}" "/home/${user}/.ssh"; \
         install -m 0600 -o "${user}" -g "${user}" \

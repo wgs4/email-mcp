@@ -27,10 +27,69 @@ check_value() {
   esac
 }
 
-check_guid() {
-  # Dovecot maildir GUIDs include dots, commas and '=', plus the hex form.
+ALLOWLIST=/etc/email-mcp-doveadm.domains
+
+check_user() {
+  value=$1
+  case "$value" in
+    '' | -*)
+      refuse "invalid user"
+      ;;
+    *'*'* | *'?'* | *'%'*)
+      refuse "wildcard user"
+      ;;
+  esac
+  if [ -e "$ALLOWLIST" ]; then
+    [ -r "$ALLOWLIST" ] || refuse "domain allowlist is not readable"
+    case "$value" in
+      *@*@*)
+        refuse "invalid user"
+        ;;
+      *@*)
+        ;;
+      *)
+        refuse "user must be local@domain when the domain allowlist is active"
+        ;;
+    esac
+    user_local=${value%@*}
+    user_domain=${value##*@}
+    [ -n "$user_local" ] && [ -n "$user_domain" ] || refuse "invalid user"
+    found=0
+    while IFS= read -r allowed || [ -n "$allowed" ]; do
+      [ -z "$allowed" ] && continue
+      if [ "$allowed" = "$user_domain" ]; then
+        found=1
+        break
+      fi
+    done <"$ALLOWLIST"
+    [ "$found" -eq 1 ] || refuse "domain not allowed: $user_domain"
+  fi
+}
+
+check_mailbox() {
   case "$1" in
-    '' | -* | *[!A-Za-z0-9._,=]*)
+    '' | -*)
+      refuse "invalid mailbox"
+      ;;
+    *'*'* | *'?'*)
+      refuse "wildcard mailbox"
+      ;;
+  esac
+}
+
+check_uid() {
+  case "$1" in
+    '' | *[!0-9]*)
+      refuse "invalid uid"
+      ;;
+  esac
+}
+
+check_guid() {
+  # Dovecot GUIDs include hostnames/dots/commas/'=' on maildir, plus pure hex.
+  [ "${#1}" -le 255 ] || refuse "invalid message GUID"
+  case "$1" in
+    '' | -* | *[!A-Za-z0-9._,=:+-]*)
       refuse "invalid message GUID"
       ;;
   esac
@@ -57,9 +116,9 @@ case "$1" in
         hdr.message-id | "guid hdr.message-id") ;;
         *) refuse "unsupported fetch fields" ;;
       esac
-      check_value "$3" "user"
-      check_value "$7" "mailbox"
-      check_value "$9" "uid"
+      check_user "$3"
+      check_mailbox "$7"
+      check_uid "$9"
     else
       refuse "unsupported fetch shape"
     fi
@@ -71,8 +130,8 @@ case "$1" in
       [ "$5" = "mailbox" ] &&
       [ "$7" = "header" ] &&
       [ "$8" = "Message-ID" ]; then
-      check_value "$3" "user"
-      check_value "$6" "mailbox"
+      check_user "$3"
+      check_mailbox "$6"
       check_value "$9" "Message-ID"
     else
       refuse "unsupported search shape"
@@ -86,11 +145,11 @@ case "$1" in
       [ "$8" = "mailbox" ] &&
       [ "${10}" = "uid" ] &&
       [ "${12}" = "guid" ]; then
-      check_value "$3" "destination user"
-      check_value "$5" "destination mailbox"
-      check_value "$7" "source user"
-      check_value "$9" "source mailbox"
-      check_value "${11}" "source uid"
+      check_user "$3"
+      check_mailbox "$5"
+      check_user "$7"
+      check_mailbox "$9"
+      check_uid "${11}"
       check_guid "${13}"
     else
       refuse "unsupported copy shape"
@@ -103,10 +162,10 @@ case "$1" in
       [ "$5" = "--" ] &&
       [ "$7" = "mailbox" ] &&
       [ "$9" = "uid" ]; then
-      check_value "$4" "destination user"
+      check_user "$4"
       check_value "$6" "flag"
-      check_value "$8" "destination mailbox"
-      check_value "${10}" "destination uid"
+      check_mailbox "$8"
+      check_uid "${10}"
     else
       refuse "unsupported flags shape"
     fi
@@ -117,8 +176,8 @@ case "$1" in
       [ "$3" = "-u" ] &&
       [ "$5" = "--" ] &&
       [ "$6" = "messages" ]; then
-      check_value "$4" "destination user"
-      check_value "$7" "destination mailbox"
+      check_user "$4"
+      check_mailbox "$7"
     else
       refuse "unsupported mailbox shape"
     fi

@@ -97,6 +97,8 @@ export const ERROR_KIND = {
   DEDUP_INCONCLUSIVE: 'dedup_inconclusive',
   /** COPY/APPEND may have reached the server but its outcome was not acknowledged. */
   DELIVERY_OUTCOME_UNKNOWN: 'delivery_outcome_unknown',
+  /** COPY exited 0 but the destination diff found no new exact message. */
+  COPY_SELECTED_NOTHING: 'copy_selected_nothing',
 } as const;
 
 export type ErrorKind = (typeof ERROR_KIND)[keyof typeof ERROR_KIND];

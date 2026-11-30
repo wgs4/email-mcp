@@ -17,10 +17,18 @@ export function sanitizeMailboxName(name: string): string {
   return trimmed;
 }
 
-/** IMAP treats the root INBOX name case-insensitively; everything else keeps its case. */
+/**
+ * IMAP treats the root INBOX name case-insensitively. Normalize bare `inbox`
+ * and the leading `inbox` component of `inbox/Sub` or `inbox.Sub`; everything
+ * else (including a non-leading INBOX component) keeps its case.
+ */
 export function canonicalMailboxName(name: string): string {
   const trimmed = name.trim();
-  return trimmed.toLowerCase() === 'inbox' ? 'INBOX' : trimmed;
+  if (trimmed.toLowerCase() === 'inbox') {
+    return 'INBOX';
+  }
+  const match = /^(inbox)([./].*)$/i.exec(trimmed);
+  return match ? `INBOX${match[2]}` : trimmed;
 }
 
 /**

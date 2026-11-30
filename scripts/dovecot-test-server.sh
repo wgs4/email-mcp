@@ -96,6 +96,7 @@ up() {
   echo "  ${DOVECOT_TEST_BIND}:${DOVECOT_TEST_SSH_PORT} -> 22/tcp (SSH)"
   docker_remote run -d \
     --name "${CONTAINER}" \
+    --hostname mail-test01.test.local \
     --restart no \
     -p "${DOVECOT_TEST_BIND}:${DOVECOT_TEST_PORT}:143" \
     -p "${DOVECOT_TEST_BIND}:${DOVECOT_TEST_SSH_PORT}:22" \

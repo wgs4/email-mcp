@@ -24,7 +24,11 @@ import { promisify } from 'node:util';
 import { ImapFlow } from 'imapflow';
 
 import ConnectionManager from '../connections/manager.js';
-import { SshDoveadmRunner } from '../routing/doveadm-delivery.js';
+import {
+  extractDoveadmGuid,
+  isUsableDoveadmGuid,
+  SshDoveadmRunner,
+} from '../routing/doveadm-delivery.js';
 import { MailboxDeliverer } from '../routing/mailbox-delivery.js';
 import type { AccountConfig } from '../types/index.js';
 
@@ -66,6 +70,7 @@ const INTERNALDATE_CFLOW = new Date('2023-02-14T11:20:00.000Z');
 const INTERNALDATE_CASE_UPPER = new Date('2023-02-14T11:25:00.000Z');
 const INTERNALDATE_CASE_LOWER = new Date('2023-02-14T11:30:00.000Z');
 const INTERNALDATE_GFLOW = new Date('2023-02-14T11:35:00.000Z');
+const INTERNALDATE_HFLOW = new Date('2023-02-14T11:40:00.000Z');
 
 type SeedKey =
   | 'flow'
@@ -80,7 +85,8 @@ type SeedKey =
   | 'cflow'
   | 'caseupper'
   | 'caselower'
-  | 'gflow';
+  | 'gflow'
+  | 'hflow';
 
 interface SeedSpec {
   key: SeedKey;
@@ -401,6 +407,13 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
         messageId: messageIdFor('gflow'),
         flags: [],
         internalDate: INTERNALDATE_GFLOW,
+      },
+      {
+        key: 'hflow',
+        subject: `${MARKER} hostname guid`,
+        messageId: messageIdFor('hflow'),
+        flags: [],
+        internalDate: INTERNALDATE_HFLOW,
       },
     ];
 
@@ -1077,6 +1090,62 @@ describeDovecot('deliver_copy_to_mailbox against Dovecot (integration)', () => {
       await expect(execFileAsync('ssh', sshArgs)).rejects.toMatchObject({
         stderr: expect.stringContaining('refused'),
       });
+    });
+
+    it('reads a realistic non-hex maildir GUID with the container hostname', async () => {
+      const flow = seeded.get('hflow');
+      const doveadmConfig = deliveryConfig.doveadm;
+      if (!flow || !doveadmConfig) throw new Error('hostname-guid fixture missing');
+
+      const runner = new SshDoveadmRunner(doveadmConfig, {
+        extraOptions: deps?.sshExtraOptions,
+      });
+      const result = await runner.run(
+        'fetch',
+        ['-u', ALICE, '--', 'guid hdr.message-id', 'mailbox', 'INBOX', 'uid', String(flow.uid)],
+        { timeoutMs: 60_000, maxBytes: 1024 * 1024 },
+      );
+      const guid = extractDoveadmGuid(result.stdout);
+
+      expect(guid).not.toBeNull();
+      expect(guid).toContain('mail-test01.test.local');
+      expect(guid).toMatch(/[^0-9a-fA-F]/);
+      expect(isUsableDoveadmGuid(guid)).toBe(true);
+    });
+
+    it('the wrapper refuses wildcard users and domains outside its allowlist', async () => {
+      const sshArgs = (remoteCommand: string) => [
+        '-i',
+        SSH_KEY,
+        '-p',
+        String(DOVECOT_SSH_PORT),
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'StrictHostKeyChecking=no',
+        '-o',
+        'UserKnownHostsFile=/dev/null',
+        `wrapped@${DOVECOT_HOST}`,
+        remoteCommand,
+      ];
+
+      await expect(
+        execFileAsync(
+          'ssh',
+          sshArgs(
+            "/usr/local/sbin/email-mcp-doveadm search -u '*' -- mailbox INBOX header Message-ID '<x@test.local>'",
+          ),
+        ),
+      ).rejects.toMatchObject({ stderr: expect.stringContaining('wildcard user') });
+
+      await expect(
+        execFileAsync(
+          'ssh',
+          sshArgs(
+            "/usr/local/sbin/email-mcp-doveadm search -u carol@other.example -- mailbox INBOX header Message-ID '<x@test.local>'",
+          ),
+        ),
+      ).rejects.toMatchObject({ stderr: expect.stringContaining('domain not allowed') });
     });
 
     it('a COPY with a wrong GUID copies nothing', async () => {
