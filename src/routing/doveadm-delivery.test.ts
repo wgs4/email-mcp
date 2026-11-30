@@ -1,0 +1,712 @@
+/**
+ * Unit tests for the PRIMARY delivery method: doveadm over SSH.
+ *
+ * Nothing here spawns ssh. `DoveadmRunner` is mocked, so the tests pin down the
+ * exact remote command shapes, the closed subcommand list, quoting/refusal of
+ * unsafe arguments, `-p`/`-i` handling, every per-message status path, and the
+ * call-level failures (sudo, ssh, unknown user, missing mailbox).
+ */
+
+import type ConnectionManager from '../connections/manager.js';
+import audit from '../safety/audit.js';
+import type { RemoteRunOptions, RemoteRunResult } from '../services/maildir/remote.js';
+import { MaildirRemoteError } from '../services/maildir/remote.js';
+import type { MailboxDeliveryConfig } from '../types/index.js';
+import type { DoveadmRunner, DoveadmSubcommand } from './doveadm-delivery.js';
+import {
+  buildDoveadmCommand,
+  buildDoveadmSshArgs,
+  DOVEADM_MAX_OUTPUT_BYTES,
+  extractDoveadmMessageId,
+  isUsableMessageId,
+  parseDoveadmUids,
+} from './doveadm-delivery.js';
+import { ERROR_KIND, WARNING_KIND } from './error-kinds.js';
+import type { DeliverArgs } from './mailbox-delivery.js';
+import { MailboxDeliverer } from './mailbox-delivery.js';
+
+const MESSAGE_ID = '<supplier-2026-11@example.com>';
+const INTERNAL_DATE = new Date('2026-11-02T09:30:00.000Z');
+
+function rawMessage(messageId = MESSAGE_ID): Buffer {
+  return Buffer.from(
+    `Message-ID: ${messageId}\r\n` +
+      'From: Supplier <supplier@example.com>\r\n' +
+      'Subject: Order 12345\r\n\r\nbody',
+  );
+}
+
+function fetchResult(overrides: Record<string, unknown> = {}) {
+  return {
+    uid: 5,
+    source: rawMessage(),
+    flags: new Set(['\\Seen', '\\Flagged']),
+    internalDate: INTERNAL_DATE,
+    envelope: {
+      messageId: MESSAGE_ID,
+      subject: 'Order 12345',
+      from: [{ name: 'Supplier', address: 'supplier@example.com' }],
+    },
+    ...overrides,
+  };
+}
+
+function createSourceClient() {
+  const release = vi.fn();
+  return {
+    mailbox: { uidValidity: 7n },
+    getMailboxLock: vi.fn().mockResolvedValue({ release }),
+    fetchOne: vi.fn().mockResolvedValue(fetchResult()),
+    search: vi.fn().mockResolvedValue([5]),
+    _release: release,
+  };
+}
+
+type FakeSourceClient = ReturnType<typeof createSourceClient>;
+
+const ACCOUNT = {
+  name: 'wgs-usa',
+  email: 'alice@example.com',
+  username: 'alice@test.local',
+  password: 'account-password',
+  imap: {
+    host: 'imap.example.com',
+    port: 993,
+    tls: true,
+    starttls: false,
+    verifySsl: true,
+  },
+  smtp: {},
+};
+
+function fakeConnections(source: FakeSourceClient): ConnectionManager {
+  return {
+    getAccountNames: () => ['wgs-usa'],
+    getAccount: () => ACCOUNT,
+    getImapClient: async () => source,
+  } as unknown as ConnectionManager;
+}
+
+function ok(stdout = ''): RemoteRunResult {
+  return {
+    stdout: Buffer.from(stdout),
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+    truncated: false,
+  };
+}
+
+function fail(exitCode: number, stderr = ''): RemoteRunResult {
+  return {
+    stdout: Buffer.alloc(0),
+    stderr,
+    exitCode,
+    timedOut: false,
+    truncated: false,
+  };
+}
+
+interface RunnerCall {
+  subcommand: DoveadmSubcommand;
+  args: string[];
+  opts: RemoteRunOptions;
+}
+
+type Handler = (
+  subcommand: DoveadmSubcommand,
+  args: string[],
+  callIndex: number,
+) => RemoteRunResult;
+
+function fakeRunner(handler: Handler): {
+  runner: DoveadmRunner;
+  calls: RunnerCall[];
+  spy: ReturnType<typeof vi.fn>;
+} {
+  const calls: RunnerCall[] = [];
+  const spy = vi.fn(
+    async (subcommand: DoveadmSubcommand, args: string[], opts: RemoteRunOptions) => {
+      calls.push({ subcommand, args, opts });
+      return handler(subcommand, args, calls.length - 1);
+    },
+  );
+  return { runner: { run: spy as unknown as DoveadmRunner['run'] }, calls, spy };
+}
+
+/** Standard happy path: mailbox exists, fetch matches, search empty then new uid. */
+function happyPath(overrides: Partial<Record<DoveadmSubcommand, Handler>> = {}): Handler {
+  let searchCount = 0;
+  return (subcommand, args, callIndex) => {
+    const override = overrides[subcommand];
+    if (override) {
+      return override(subcommand, args, callIndex);
+    }
+    if (subcommand === 'fetch') {
+      return ok(`hdr.message-id: ${MESSAGE_ID}`);
+    }
+    if (subcommand === 'search') {
+      searchCount += 1;
+      return ok(searchCount === 1 ? '' : '900\n901');
+    }
+    return ok();
+  };
+}
+
+const DOVEADM_CONFIG = {
+  enabled: true,
+  sshHost: 'mailserver',
+  doveadmPath: '/usr/bin/doveadm',
+  connectTimeoutSeconds: 10,
+  commandTimeoutSeconds: 60,
+  identityFile: '/home/test/.ssh/id_ed25519',
+  sourceUsers: { 'wgs-usa': 'alice@test.local' },
+};
+
+const CONFIG: MailboxDeliveryConfig = {
+  allowedDomains: ['example.com'],
+  maxMessages: 50,
+  defaultMethod: 'doveadm',
+  doveadm: DOVEADM_CONFIG,
+};
+
+const BASE_ARGS: DeliverArgs & { method: 'doveadm' } = {
+  sourceAccount: 'wgs-usa',
+  sourceMailbox: 'INBOX',
+  emailIds: ['5'],
+  destAddress: 'bob@example.com',
+  destMailbox: 'INBOX',
+  markUnread: true,
+  confirm: false,
+  method: 'doveadm',
+};
+
+describe('buildDoveadmCommand', () => {
+  it('builds fetch exactly', () => {
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'fetch', [
+        '-u',
+        'alice@test.local',
+        'hdr.message-id',
+        'mailbox',
+        'INBOX',
+        'uid',
+        '5',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' fetch '-u' 'alice@test.local' 'hdr.message-id' 'mailbox' 'INBOX' 'uid' '5'",
+    );
+  });
+
+  it('builds search exactly', () => {
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'search', [
+        '-u',
+        'bob@example.com',
+        'mailbox',
+        'INBOX',
+        'header',
+        'Message-ID',
+        MESSAGE_ID,
+      ]),
+    ).toBe(
+      `LC_ALL=C sudo -n '/usr/bin/doveadm' search '-u' 'bob@example.com' 'mailbox' 'INBOX' 'header' 'Message-ID' '${MESSAGE_ID}'`,
+    );
+  });
+
+  it('builds copy exactly', () => {
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'copy', [
+        '-u',
+        'bob@example.com',
+        'INBOX',
+        'user',
+        'alice@test.local',
+        'mailbox',
+        'INBOX',
+        'uid',
+        '5',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' copy '-u' 'bob@example.com' 'INBOX' 'user' 'alice@test.local' 'mailbox' 'INBOX' 'uid' '5'",
+    );
+  });
+
+  it('builds flags and mailbox exactly', () => {
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'flags', [
+        'remove',
+        '-u',
+        'bob@example.com',
+        '\\Seen',
+        'mailbox',
+        'INBOX',
+        'uid',
+        '900',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' flags 'remove' '-u' 'bob@example.com' '\\Seen' 'mailbox' 'INBOX' 'uid' '900'",
+    );
+    expect(
+      buildDoveadmCommand('/usr/bin/doveadm', 'mailbox', [
+        'status',
+        '-u',
+        'bob@example.com',
+        'messages',
+        'INBOX',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' mailbox 'status' '-u' 'bob@example.com' 'messages' 'INBOX'",
+    );
+  });
+
+  it("escapes a single quote with shQuote's '\\'' form", () => {
+    expect(buildDoveadmCommand('/usr/bin/doveadm', 'fetch', ['-u', "o'brien"])).toBe(
+      "LC_ALL=C sudo -n '/usr/bin/doveadm' fetch '-u' 'o'\\''brien'",
+    );
+  });
+
+  it.each([
+    ['newline', 'a\nb'],
+    ['carriage return', 'a\rb'],
+    ['NUL', 'a\u0000b'],
+  ])('refuses %s in an argument', (_label, value) => {
+    expect(() => buildDoveadmCommand('/usr/bin/doveadm', 'fetch', [value])).toThrow();
+  });
+
+  it('refuses a subcommand outside the closed list', () => {
+    expect(() =>
+      buildDoveadmCommand('/usr/bin/doveadm', 'expunge' as DoveadmSubcommand, []),
+    ).toThrow(/not allowed/);
+  });
+
+  it.each([
+    ['relative path', 'doveadm'],
+    ['dot segment', '/usr/../bin/doveadm'],
+    ['shell metacharacter', '/usr/bin/doveadm;id'],
+  ])('refuses a bad doveadm_path (%s)', (_label, doveadmPath) => {
+    expect(() => buildDoveadmCommand(doveadmPath, 'fetch', [])).toThrow();
+  });
+});
+
+describe('buildDoveadmSshArgs', () => {
+  const base = { sshHost: 'mailserver', connectTimeoutSeconds: 10 };
+
+  it('omits -p and -i when not configured', () => {
+    const args = buildDoveadmSshArgs(base, 'REMOTE');
+    expect(args).toContain('BatchMode=yes');
+    expect(args).toContain('ConnectTimeout=10');
+    expect(args).not.toContain('-p');
+    expect(args).not.toContain('-i');
+    expect(args.slice(-3)).toEqual(['--', 'mailserver', 'REMOTE']);
+  });
+
+  it('adds -p only when ssh_port is set', () => {
+    const args = buildDoveadmSshArgs({ ...base, sshPort: 23500 }, 'REMOTE');
+    const portIndex = args.indexOf('-p');
+    expect(portIndex).toBeGreaterThan(-1);
+    expect(args[portIndex + 1]).toBe('23500');
+  });
+
+  it('adds the identity file with IdentitiesOnly=yes', () => {
+    const args = buildDoveadmSshArgs(
+      { ...base, identityFile: '/home/test/.ssh/id_ed25519' },
+      'REMOTE',
+    );
+    const identityIndex = args.indexOf('-i');
+    expect(identityIndex).toBeGreaterThan(-1);
+    expect(args[identityIndex + 1]).toBe('/home/test/.ssh/id_ed25519');
+    expect(args[identityIndex + 2]).toBe('-o');
+    expect(args[identityIndex + 3]).toBe('IdentitiesOnly=yes');
+  });
+
+  it('appends test-only extra options before --', () => {
+    const args = buildDoveadmSshArgs(base, 'REMOTE', ['-o', 'StrictHostKeyChecking=no']);
+    const separator = args.indexOf('--');
+    expect(args.slice(separator - 2, separator)).toEqual(['-o', 'StrictHostKeyChecking=no']);
+  });
+
+  it('refuses a relative identity file and a bad host', () => {
+    expect(() => buildDoveadmSshArgs({ ...base, identityFile: '.ssh/id' }, 'REMOTE')).toThrow();
+    expect(() =>
+      buildDoveadmSshArgs({ ...base, sshHost: '-oProxyCommand=id' }, 'REMOTE'),
+    ).toThrow();
+  });
+});
+
+describe('doveadm output helpers', () => {
+  it('validates Message-ID shape', () => {
+    expect(isUsableMessageId(MESSAGE_ID)).toBe(true);
+    expect(isUsableMessageId(null)).toBe(false);
+    expect(isUsableMessageId('')).toBe(false);
+    expect(isUsableMessageId('not-an-id')).toBe(false);
+    expect(isUsableMessageId('<a b>')).toBe(false);
+  });
+
+  it('extracts a Message-ID from doveadm fetch output', () => {
+    expect(extractDoveadmMessageId(`hdr.message-id: ${MESSAGE_ID}\n`)).toBe(MESSAGE_ID);
+    expect(extractDoveadmMessageId('hdr.message-id: NIL')).toBeNull();
+  });
+
+  it('parses UIDs and ignores blank/odd lines', () => {
+    expect(parseDoveadmUids('900\n901\n\nnot-a-uid\n0\n')).toEqual([900, 901]);
+  });
+});
+
+describe('MailboxDeliverer doveadm method', () => {
+  let source: FakeSourceClient;
+  let auditLog: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    source = createSourceClient();
+    auditLog = vi.spyOn(audit, 'log').mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeDeliverer(
+    handler: Handler,
+    config: MailboxDeliveryConfig = CONFIG,
+  ): { deliverer: MailboxDeliverer; calls: RunnerCall[] } {
+    const { runner, calls } = fakeRunner(handler);
+    const deliverer = new MailboxDeliverer(fakeConnections(source), config, {
+      doveadmRunner: runner,
+      env: {},
+    });
+    return { deliverer, calls };
+  }
+
+  it('dry run issues only mailbox/fetch/search — no copy or flags', async () => {
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.success).toBe(true);
+    expect(r.dry_run).toBe(true);
+    expect(r.method).toBe('doveadm');
+    expect(r.results[0].status).toBe('would_copy');
+    expect(r.results[0].message_id).toBe(MESSAGE_ID);
+    expect(calls.map((c) => c.subcommand)).toEqual(['mailbox', 'fetch', 'search']);
+    expect(calls[0].opts).toEqual({
+      timeoutMs: 60_000,
+      maxBytes: DOVEADM_MAX_OUTPUT_BYTES,
+    });
+    expect(auditLog).toHaveBeenCalledTimes(1);
+    expect(auditLog.mock.calls[0][2]).toMatchObject({ dry_run: true, count: 1 });
+  });
+
+  it('confirm copies server-side, finds the highest new UID and removes \\Seen', async () => {
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(true);
+    expect(r.dry_run).toBe(false);
+    expect(r.results[0].status).toBe('copied');
+    expect(r.results[0].dest_uid).toBe(901);
+    expect(calls.map((c) => c.subcommand)).toEqual([
+      'mailbox',
+      'fetch',
+      'search',
+      'copy',
+      'search',
+      'flags',
+    ]);
+    expect(calls[3].args).toEqual([
+      '-u',
+      'bob@example.com',
+      'INBOX',
+      'user',
+      'alice@test.local',
+      'mailbox',
+      'INBOX',
+      'uid',
+      '5',
+    ]);
+    expect(calls[5].args).toEqual([
+      'remove',
+      '-u',
+      'bob@example.com',
+      '\\Seen',
+      'mailbox',
+      'INBOX',
+      'uid',
+      '901',
+    ]);
+    expect(auditLog).toHaveBeenCalledTimes(1);
+    expect(auditLog.mock.calls[0][2]).toMatchObject({
+      source_uid: 5,
+      status: 'copied',
+      dest_uid: 901,
+    });
+  });
+
+  it('reports duplicate_skipped on a dedup hit without copying', async () => {
+    const { deliverer, calls } = makeDeliverer(
+      happyPath({
+        search: () => ok('432\n433'),
+      }),
+    );
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('duplicate_skipped');
+    expect(r.results[0].dest_uid).toBe(432);
+    expect(calls.some((c) => c.subcommand === 'copy')).toBe(false);
+    expect(calls.some((c) => c.subcommand === 'flags')).toBe(false);
+  });
+
+  it('reports already_present on a dry-run dedup hit', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        search: () => ok('432'),
+      }),
+    );
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.results[0].status).toBe('already_present');
+  });
+
+  it('fails an item with no_message_id before any fetch/search', async () => {
+    source.fetchOne.mockResolvedValue(
+      fetchResult({
+        envelope: {
+          messageId: null,
+          subject: 'Order 12345',
+          from: [{ name: 'Supplier', address: 'supplier@example.com' }],
+        },
+      }),
+    );
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBeNull();
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.NO_MESSAGE_ID);
+    expect(calls.map((c) => c.subcommand)).toEqual(['mailbox']);
+  });
+
+  it('fails source_mismatch when doveadm returns a different Message-ID', async () => {
+    const { deliverer, calls } = makeDeliverer(
+      happyPath({
+        fetch: () => ok('hdr.message-id: <different@example.com>'),
+      }),
+    );
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].status).toBe('failed');
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.SOURCE_MISMATCH);
+    expect(calls.some((c) => c.subcommand === 'search')).toBe(false);
+  });
+
+  it('treats an unknown source user as source_mismatch (item failure)', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        fetch: () => fail(67, "doveadm: Error: User doesn't exist: alice@test.local"),
+      }),
+    );
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.success).toBe(false);
+    expect(r.results[0].error_kind).toBe(ERROR_KIND.SOURCE_MISMATCH);
+  });
+
+  it('maps a missing destination mailbox to a call-level dest_mailbox_not_found', async () => {
+    const { deliverer, calls } = makeDeliverer(
+      happyPath({
+        mailbox: () => fail(1, "doveadm mailbox status: Mailbox doesn't exist: NoSuchFolder"),
+      }),
+    );
+
+    const r = await deliverer.deliver({
+      ...BASE_ARGS,
+      destMailbox: 'NoSuchFolder',
+      confirm: true,
+    });
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.DEST_MAILBOX_NOT_FOUND);
+    expect(r.results).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('maps an unknown destination user to a call-level dest_user_not_found', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        mailbox: () => fail(67, "doveadm: Error: User doesn't exist: nobody@example.com"),
+      }),
+    );
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.DEST_USER_NOT_FOUND);
+    expect(r.results).toEqual([]);
+  });
+
+  it('maps a sudo refusal to sudo_denied with the sudoers hint', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        mailbox: () => fail(1, 'sudo: a password is required'),
+      }),
+    );
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.error_kind).toBe(ERROR_KIND.SUDO_DENIED);
+    expect(r.error_message).toContain('sudoers');
+    expect(r.error_message).toContain('/usr/bin/doveadm');
+  });
+
+  it('maps ssh exit 255 to ssh_failed', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        mailbox: () => fail(255, 'ssh: connect to host mailserver port 22: Connection refused'),
+      }),
+    );
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.error_kind).toBe(ERROR_KIND.SSH_FAILED);
+  });
+
+  it('maps a timed-out command to connection_error', async () => {
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        mailbox: () => ({ ...ok(), timedOut: true }),
+      }),
+    );
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.error_kind).toBe(ERROR_KIND.CONNECTION_ERROR);
+    expect(r.error_message).toContain('timed out');
+  });
+
+  it('refuses a method that is not enabled before running anything', async () => {
+    const disabled: MailboxDeliveryConfig = {
+      ...CONFIG,
+      doveadm: { ...DOVEADM_CONFIG, enabled: false },
+    };
+    const { deliverer, calls } = makeDeliverer(happyPath(), disabled);
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.METHOD_NOT_ENABLED);
+    expect(r.method).toBe('doveadm');
+    expect(calls).toEqual([]);
+  });
+
+  it('uses the source account username when source_users has no override', async () => {
+    const config: MailboxDeliveryConfig = {
+      ...CONFIG,
+      doveadm: { ...DOVEADM_CONFIG, sourceUsers: {} },
+    };
+    const { deliverer, calls } = makeDeliverer(happyPath(), config);
+
+    await deliverer.deliver(BASE_ARGS);
+
+    expect(calls[1].args).toEqual([
+      '-u',
+      'alice@test.local',
+      'hdr.message-id',
+      'mailbox',
+      'INBOX',
+      'uid',
+      '5',
+    ]);
+  });
+
+  it('keeps flags when markUnread is false and there is no \\Deleted', async () => {
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    await deliverer.deliver({ ...BASE_ARGS, confirm: true, markUnread: false });
+
+    expect(calls.some((c) => c.subcommand === 'flags')).toBe(false);
+  });
+
+  it('always removes \\Deleted even when markUnread is false', async () => {
+    source.fetchOne.mockResolvedValue(fetchResult({ flags: new Set(['\\Seen', '\\Deleted']) }));
+    const { deliverer, calls } = makeDeliverer(happyPath());
+
+    await deliverer.deliver({ ...BASE_ARGS, confirm: true, markUnread: false });
+
+    const flagsCall = calls.find((c) => c.subcommand === 'flags');
+    expect(flagsCall?.args).toEqual([
+      'remove',
+      '-u',
+      'bob@example.com',
+      '\\Deleted',
+      'mailbox',
+      'INBOX',
+      'uid',
+      '901',
+    ]);
+  });
+
+  it('reports copied with dest_uid_unknown when the post-copy search finds nothing', async () => {
+    let searchCount = 0;
+    const { deliverer } = makeDeliverer(
+      happyPath({
+        search: () => {
+          searchCount += 1;
+          return ok(searchCount === 1 ? '' : '');
+        },
+      }),
+    );
+
+    const r = await deliverer.deliver({ ...BASE_ARGS, confirm: true });
+
+    expect(r.results[0].status).toBe('copied');
+    expect(r.results[0].dest_uid).toBeNull();
+    expect(r.results[0].warnings.map((w) => w.kind)).toContain(WARNING_KIND.DEST_UID_UNKNOWN);
+  });
+
+  it('maps a runner-thrown MaildirRemoteError to the matching kind', async () => {
+    const deliverer = new MailboxDeliverer(fakeConnections(source), CONFIG, {
+      doveadmRunner: {
+        run: async () => {
+          throw new MaildirRemoteError('sudo refused', 'sudo_denied');
+        },
+      } as unknown as DoveadmRunner,
+      env: {},
+    });
+
+    const r = await deliverer.deliver(BASE_ARGS);
+
+    expect(r.success).toBe(false);
+    expect(r.error_kind).toBe(ERROR_KIND.SUDO_DENIED);
+    expect(r.error_message).toContain('sudo refused');
+  });
+
+  it('resolves the source user from source_users when configured', async () => {
+    const config: MailboxDeliveryConfig = {
+      ...CONFIG,
+      doveadm: { ...DOVEADM_CONFIG, sourceUsers: { 'wgs-usa': 'david@test.local' } },
+    };
+    const { deliverer, calls } = makeDeliverer(happyPath(), config);
+
+    await deliverer.deliver(BASE_ARGS);
+
+    expect(calls[1].args[1]).toBe('david@test.local');
+  });
+
+  it('returns method imap_master when that method is selected', async () => {
+    // The imap_master path is covered in mailbox-delivery.test.ts; this only
+    // pins the selected method into the result shape.
+    const { deliverer } = makeDeliverer(happyPath());
+    const r = await deliverer.deliver({ ...BASE_ARGS, method: 'imap_master' });
+
+    expect(r.method).toBe('imap_master');
+    expect(r.error_kind).toBe(ERROR_KIND.METHOD_NOT_ENABLED);
+  });
+});
