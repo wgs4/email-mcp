@@ -145,8 +145,7 @@ export type CopyResult =
       source_uid: number | null;
     };
 
-interface FetchedSource {
-  raw: Buffer;
+export interface FetchedSourceMeta {
   flags: string[];
   internalDate: Date | undefined;
   messageId: string | null;
@@ -154,6 +153,10 @@ interface FetchedSource {
   from: string | null;
   sizeBytes: number | null;
   uidValidity: bigint;
+}
+
+export interface FetchedSource extends FetchedSourceMeta {
+  raw: Buffer;
 }
 
 /** What steps 1-3 produce, for either mode's tail to finish with. */
@@ -197,6 +200,90 @@ function classifyImapError(err: unknown, fallback: ErrorKind): MoveError {
     return new MoveError(ERROR_KIND.CONNECTION_ERROR, msg);
   }
   return new MoveError(fallback, msg);
+}
+
+/**
+ * FETCH only the metadata needed by the doveadm path: flags, envelope,
+ * INTERNALDATE and size. No message body crosses the IMAP connection or the
+ * tool's memory for a server-side copy.
+ */
+export async function fetchSourceMetadata(
+  connections: ConnectionManager,
+  account: string,
+  mailbox: string,
+  uid: number,
+): Promise<FetchedSourceMeta> {
+  const client = await connections.getImapClient(account);
+  const lock = await client.getMailboxLock(mailbox);
+  try {
+    const uidValidity = client.mailbox && client.mailbox.uidValidity;
+    const msg = await client.fetchOne(
+      String(uid),
+      { uid: true, flags: true, envelope: true, internalDate: true, size: true },
+      { uid: true },
+    );
+    if (!msg) {
+      throw new MoveError(
+        ERROR_KIND.SOURCE_NOT_FOUND,
+        `email ${uid} not found in ${account}/${mailbox}`,
+      );
+    }
+    const env = msg.envelope;
+    return {
+      flags: msg.flags ? [...msg.flags] : [],
+      internalDate: toDate(msg.internalDate),
+      messageId: env?.messageId ?? null,
+      subject: env?.subject ?? null,
+      from: formatFrom(env?.from?.[0]),
+      sizeBytes: typeof msg.size === 'number' ? msg.size : null,
+      uidValidity: typeof uidValidity === 'bigint' ? uidValidity : 0n,
+    };
+  } finally {
+    lock.release();
+  }
+}
+
+/**
+ * FETCH one source message read-only: raw RFC822 + flags + INTERNALDATE +
+ * envelope, under a short mailbox lock. Exported as a function so the
+ * master-user delivery path can reuse the exact same fetch without inheriting
+ * the movers' saga: the source is never written to either way.
+ */
+export async function fetchSourceMessage(
+  connections: ConnectionManager,
+  account: string,
+  mailbox: string,
+  uid: number,
+): Promise<FetchedSource> {
+  const client = await connections.getImapClient(account);
+  const lock = await client.getMailboxLock(mailbox);
+  try {
+    const uidValidity = client.mailbox && client.mailbox.uidValidity;
+    const msg = await client.fetchOne(
+      String(uid),
+      { uid: true, source: true, flags: true, envelope: true, internalDate: true },
+      { uid: true },
+    );
+    if (!msg || !msg.source) {
+      throw new MoveError(
+        ERROR_KIND.SOURCE_NOT_FOUND,
+        `email ${uid} not found in ${account}/${mailbox}`,
+      );
+    }
+    const env = msg.envelope;
+    return {
+      raw: msg.source,
+      flags: msg.flags ? [...msg.flags] : [],
+      internalDate: toDate(msg.internalDate),
+      messageId: env?.messageId ?? null,
+      subject: env?.subject ?? null,
+      from: formatFrom(env?.from?.[0]),
+      sizeBytes: msg.source.length,
+      uidValidity: typeof uidValidity === 'bigint' ? uidValidity : 0n,
+    };
+  } finally {
+    lock.release();
+  }
 }
 
 /** Human-readable reason a destination Subject failed the shared ticket check. */
@@ -591,7 +678,7 @@ export class CrossAccountMover {
     const { sourceAccount, sourceMailbox, destAccount, destMailbox } = args;
 
     // 1. FETCH source.
-    const src = await this.fetchSource(sourceAccount, sourceMailbox, uid);
+    const src = await fetchSourceMessage(this.connections, sourceAccount, sourceMailbox, uid);
 
     // 1a. osTicket threading: prepend the tag to the top-level Subject before
     // dedup and APPEND. A subject already belonging to a different ticket, or
@@ -757,38 +844,6 @@ export class CrossAccountMover {
         message: `copy completed but was not audit-logged: ${err instanceof Error ? err.message : String(err)}`,
       });
       return null;
-    }
-  }
-
-  private async fetchSource(account: string, mailbox: string, uid: number): Promise<FetchedSource> {
-    const client = await this.connections.getImapClient(account);
-    const lock = await client.getMailboxLock(mailbox);
-    try {
-      const uidValidity = client.mailbox && client.mailbox.uidValidity;
-      const msg = await client.fetchOne(
-        String(uid),
-        { uid: true, source: true, flags: true, envelope: true, internalDate: true },
-        { uid: true },
-      );
-      if (!msg || !msg.source) {
-        throw new MoveError(
-          ERROR_KIND.SOURCE_NOT_FOUND,
-          `email ${uid} not found in ${account}/${mailbox}`,
-        );
-      }
-      const env = msg.envelope;
-      return {
-        raw: msg.source,
-        flags: msg.flags ? [...msg.flags] : [],
-        internalDate: toDate(msg.internalDate),
-        messageId: env?.messageId ?? null,
-        subject: env?.subject ?? null,
-        from: formatFrom(env?.from?.[0]),
-        sizeBytes: msg.source.length,
-        uidValidity: typeof uidValidity === 'bigint' ? uidValidity : 0n,
-      };
-    } finally {
-      lock.release();
     }
   }
 

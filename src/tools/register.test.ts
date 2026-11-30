@@ -10,6 +10,7 @@ vi.mock('./calendar.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./contacts.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./cross-account-copy.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./cross-account-move.tool.js', () => ({ default: vi.fn() }));
+vi.mock('./deliver-copy.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./drafts.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./emails.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./export.tool.js', () => ({ default: vi.fn() }));
@@ -34,6 +35,7 @@ import registerAccountsTools from './accounts.tool.js';
 import registerBulkTools from './bulk.tool.js';
 import registerCrossAccountCopyTool from './cross-account-copy.tool.js';
 import registerCrossAccountMoveTool from './cross-account-move.tool.js';
+import registerDeliverCopyTool from './deliver-copy.tool.js';
 import registerDraftTools from './drafts.tool.js';
 import registerEmailsTools from './emails.tool.js';
 import registerFolderTools from './folders.tool.js';
@@ -44,7 +46,10 @@ import registerSchedulerTools from './scheduler.tool.js';
 import registerSendTools from './send.tool.js';
 import { registerTemplateWriteTools } from './templates.tool.js';
 
-function createConfig(readOnly: boolean): AppConfig {
+function createConfig(
+  readOnly: boolean,
+  mailboxDelivery?: AppConfig['mailboxDelivery'],
+): AppConfig {
   return {
     settings: {
       rateLimit: 10,
@@ -68,6 +73,7 @@ function createConfig(readOnly: boolean): AppConfig {
     },
     accounts: [],
     searches: [],
+    mailboxDelivery,
   };
 }
 
@@ -138,6 +144,68 @@ describe('registerAllTools', () => {
     expect(registerFolderTools).not.toHaveBeenCalled();
     expect(registerTemplateWriteTools).not.toHaveBeenCalled();
     expect(registerSchedulerTools).not.toHaveBeenCalled();
+  });
+
+  it('registers deliver_copy_to_mailbox when any method is enabled and not read-only', () => {
+    const call = (cfg: AppConfig) =>
+      registerAllTools(
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        cfg,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+      );
+    const doveadm = {
+      enabled: true,
+      sshHost: 'mailserver',
+      doveadmPath: '/usr/bin/doveadm',
+      connectTimeoutSeconds: 10,
+      commandTimeoutSeconds: 60,
+      sourceUsers: {},
+    };
+    const enabled = {
+      allowedDomains: ['example.com'],
+      maxMessages: 50,
+      defaultMethod: 'doveadm' as const,
+      doveadm,
+    };
+
+    call(createConfig(false));
+    expect(registerDeliverCopyTool).not.toHaveBeenCalled();
+
+    call(createConfig(false, { ...enabled, doveadm: { ...doveadm, enabled: false } }));
+    expect(registerDeliverCopyTool).not.toHaveBeenCalled();
+
+    call(createConfig(false, enabled));
+    expect(registerDeliverCopyTool).toHaveBeenCalledTimes(1);
+
+    // The optional imap_master method is enough on its own.
+    call(
+      createConfig(false, {
+        allowedDomains: ['example.com'],
+        maxMessages: 50,
+        defaultMethod: 'imap_master',
+        masterUser: {
+          enabled: true,
+          username: 'mcpmaster',
+          separator: '*',
+          allowInsecureAuth: true,
+        },
+      }),
+    );
+    expect(registerDeliverCopyTool).toHaveBeenCalledTimes(2);
+
+    // read_only wins even when a method is enabled.
+    call(createConfig(true, enabled));
+    expect(registerDeliverCopyTool).toHaveBeenCalledTimes(2);
   });
 
   it('registers maildir tools only when [maildir] enabled = true', () => {

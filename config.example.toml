@@ -138,3 +138,47 @@ tls = true
 # max_results = 2000
 # concurrency = 3
 
+# ============================================================
+# MAILBOX DELIVERY (deliver_copy_to_mailbox, OFF by default)
+# Copies messages from a configured account into any mailbox on the same
+# Dovecot server. The default method runs doveadm over SSH, allowed by the
+# root-equivalent sudoers rule documented in docs/deliver-copy-to-mailbox.md
+# (doveadm -c/-o can load code as root; protect the SSH key accordingly). An
+# optional hardening wrapper is documented there too. An optional master-user
+# IMAP method is shown at the bottom.
+# ============================================================
+
+# [mailbox_delivery]
+# allowed_domains = ["wgsusa.com", "allpedal.com", "warehousespeakers.com"]  # required when enabled
+# max_messages = 50                     # cap per call (1..500)
+# default_method = "doveadm"            # "doveadm" | "imap_master"
+#
+# [mailbox_delivery.doveadm]
+# enabled = true
+# ssh_host = "mailserver"               # ssh_config alias or user@host
+# ssh_port = 23500                      # optional; omit to use ssh_config / 22
+# doveadm_path = "/usr/bin/doveadm"     # must be absolute, must match the sudoers rule
+# connect_timeout_seconds = 10
+# command_timeout_seconds = 60
+# # Optional: identity file for the SSH login. The loader expands "~".
+# # identity_file = "~/.ssh/id_ed25519"
+# # Dovecot login name of each SOURCE account, when it differs from the account's username.
+# # source_users = { "wgs-usa" = "owner@example.com" }
+#
+# # Optional second method. Off unless enabled.
+# [mailbox_delivery.master_user]
+# enabled = false
+# username = "mcp-deliver"
+# password_file = "~/.config/email-mcp/master-user.pass"  # first line, trimmed
+# Env EMAIL_MCP_MASTER_PASSWORD overrides password_file.
+# separator = "*"                       # Dovecot auth_master_user_separator
+## Test-only escape hatch: plaintext master login on a loopback/private host.
+## Never enable this against a real mail server.
+# allow_insecure_auth = false
+# [mailbox_delivery.master_user.imap]
+# host = "mail.example.com"
+# port = 993
+# tls = true
+# starttls = false
+# verify_ssl = true
+

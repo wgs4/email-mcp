@@ -1,4 +1,5 @@
 import {
+  canonicalMailboxName,
   sanitizeMailboxName,
   sanitizeSearchQuery,
   sanitizeTemplateVariable,
@@ -171,5 +172,21 @@ describe('validateInputLength', () => {
 
   it('allows under max length', () => {
     expect(() => validateInputLength('ab', 5, 'name')).not.toThrow();
+  });
+});
+
+describe('canonicalMailboxName', () => {
+  it('normalizes INBOX and its leading component, preserving the rest', () => {
+    expect(canonicalMailboxName('inbox')).toBe('INBOX');
+    expect(canonicalMailboxName('InBoX')).toBe('INBOX');
+    expect(canonicalMailboxName('inbox/Subfolder')).toBe('INBOX/Subfolder');
+    expect(canonicalMailboxName('inbox.Archive')).toBe('INBOX.Archive');
+    expect(canonicalMailboxName('INBOX.Archive')).toBe('INBOX.Archive');
+  });
+
+  it('preserves other names and non-leading INBOX components', () => {
+    expect(canonicalMailboxName('Archive/inbox')).toBe('Archive/inbox');
+    expect(canonicalMailboxName('InboxFoo')).toBe('InboxFoo');
+    expect(canonicalMailboxName('Sent')).toBe('Sent');
   });
 });

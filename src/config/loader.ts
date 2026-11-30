@@ -5,14 +5,18 @@
  */
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 import { parse as parseTOML, stringify as stringifyTOML } from 'smol-toml';
 import type {
   AccountConfig,
   AppConfig,
+  DoveadmConfig,
   HookRule,
+  MailboxDeliveryConfig,
   MaildirConfig,
+  MasterUserConfig,
   OAuth2Config,
   SearchPreset,
 } from '../types/index.js';
@@ -297,10 +301,69 @@ function normalizeMaildirConfig(raw: RawAppConfig['maildir']): MaildirConfig | u
   };
 }
 
+/** `~` must never reach a path API unexpanded: fs would read the literal `~` directory. */
+function expandHome(filePath: string): string {
+  if (filePath === '~') return os.homedir();
+  if (filePath.startsWith('~/')) return path.join(os.homedir(), filePath.slice(2));
+  return filePath;
+}
+
+type RawMailboxDelivery = NonNullable<RawAppConfig['mailbox_delivery']>;
+
+function normalizeDoveadmConfig(raw: RawMailboxDelivery['doveadm']): DoveadmConfig | undefined {
+  if (!raw) return undefined;
+  return {
+    enabled: raw.enabled,
+    sshHost: raw.ssh_host,
+    sshPort: raw.ssh_port,
+    doveadmPath: raw.doveadm_path,
+    connectTimeoutSeconds: raw.connect_timeout_seconds,
+    commandTimeoutSeconds: raw.command_timeout_seconds,
+    identityFile: raw.identity_file ? expandHome(raw.identity_file) : undefined,
+    sourceUsers: raw.source_users,
+  };
+}
+
+function normalizeMasterUserConfig(
+  raw: RawMailboxDelivery['master_user'],
+): MasterUserConfig | undefined {
+  if (!raw) return undefined;
+  return {
+    enabled: raw.enabled,
+    username: raw.username,
+    passwordFile: raw.password_file ? expandHome(raw.password_file) : undefined,
+    separator: raw.separator,
+    allowInsecureAuth: raw.allow_insecure_auth,
+    imap: raw.imap
+      ? {
+          host: raw.imap.host,
+          port: raw.imap.port,
+          tls: raw.imap.tls,
+          starttls: raw.imap.starttls,
+          verifySsl: raw.imap.verify_ssl,
+        }
+      : undefined,
+  };
+}
+
+function normalizeMailboxDeliveryConfig(
+  raw: RawAppConfig['mailbox_delivery'],
+): MailboxDeliveryConfig | undefined {
+  if (!raw) return undefined;
+  return {
+    allowedDomains: raw.allowed_domains,
+    maxMessages: raw.max_messages,
+    defaultMethod: raw.default_method,
+    doveadm: normalizeDoveadmConfig(raw.doveadm),
+    masterUser: normalizeMasterUserConfig(raw.master_user),
+  };
+}
+
 function normalizeConfig(raw: RawAppConfig): AppConfig {
   return {
     database: resolveDatabaseConfig(raw.database),
     maildir: normalizeMaildirConfig(raw.maildir),
+    mailboxDelivery: normalizeMailboxDeliveryConfig(raw.mailbox_delivery),
     settings: {
       rateLimit: raw.settings.rate_limit,
       readOnly: raw.settings.read_only,

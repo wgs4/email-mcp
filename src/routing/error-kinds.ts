@@ -51,6 +51,54 @@ export const ERROR_KIND = {
   DEDUP_TAG_MISMATCH: 'dedup_tag_mismatch',
   /** Tagged move requested but migration 003 has not been applied — refuse before APPEND. */
   MIGRATION_REQUIRED: 'migration_required',
+  /** deliver_copy_to_mailbox: destAddress is not local@domain. */
+  DEST_ADDRESS_INVALID: 'dest_address_invalid',
+  /** deliver_copy_to_mailbox: destAddress domain is not in mailbox_delivery.allowed_domains. */
+  DEST_DOMAIN_NOT_ALLOWED: 'dest_domain_not_allowed',
+  /** No EMAIL_MCP_MASTER_PASSWORD and no usable mailbox_delivery.master_user.password_file. */
+  MASTER_PASSWORD_MISSING: 'master_password_missing',
+  /** The master password file is readable by group/other (mode & 0o077). */
+  MASTER_PASSWORD_FILE_INSECURE: 'master_password_file_insecure',
+  /** The master-user login was rejected by the server. */
+  MASTER_LOGIN_FAILED: 'master_login_failed',
+  /** The destination mailbox does not exist and must not be auto-created. */
+  DEST_MAILBOX_NOT_FOUND: 'dest_mailbox_not_found',
+  /** More resolved UIDs than mailbox_delivery.max_messages — nothing is written. */
+  TOO_MANY_MESSAGES: 'too_many_messages',
+  /** deliver_copy_to_mailbox needs exactly one of emailIds / search. */
+  NO_SELECTION: 'no_selection',
+  /** The requested delivery method (or mailbox_delivery.default_method) is disabled. */
+  METHOD_NOT_ENABLED: 'method_not_enabled',
+  /** doveadm fetch returned no Message-ID or one that differs from IMAP's. */
+  SOURCE_MISMATCH: 'source_mismatch',
+  /** doveadm says the destination user does not exist (exit 67). */
+  DEST_USER_NOT_FOUND: 'dest_user_not_found',
+  /** sudo refused the doveadm command (the narrow sudoers rule is missing). */
+  SUDO_DENIED: 'sudo_denied',
+  /** The ssh transport failed (exit 255). */
+  SSH_FAILED: 'ssh_failed',
+  /** A doveadm command failed in a way with no more specific kind. */
+  DOVEADM_FAILED: 'doveadm_failed',
+  /** doveadm cannot dedup or find a copy without a Message-ID (item failure). */
+  NO_MESSAGE_ID: 'no_message_id',
+  /** The source mailbox's UIDVALIDITY changed between UID resolution and FETCH. */
+  SOURCE_CHANGED: 'source_changed',
+  /** A batch transport failure left this item unprocessed. */
+  NOT_ATTEMPTED: 'not_attempted',
+  /** Source mailbox name is empty, wildcarded or starts with '-'. */
+  SOURCE_MAILBOX_INVALID: 'source_mailbox_invalid',
+  /** Destination mailbox name is empty, wildcarded or starts with '-'. */
+  DEST_MAILBOX_INVALID: 'dest_mailbox_invalid',
+  /** A doveadm user value starts with '-'. */
+  SOURCE_USER_INVALID: 'source_user_invalid',
+  /** The optional master-user login would run over plaintext IMAP. */
+  MASTER_INSECURE_TRANSPORT: 'master_insecure_transport',
+  /** A dedup candidate could not be read, so "no duplicate" is unproven. */
+  DEDUP_INCONCLUSIVE: 'dedup_inconclusive',
+  /** COPY/APPEND may have reached the server but its outcome was not acknowledged. */
+  DELIVERY_OUTCOME_UNKNOWN: 'delivery_outcome_unknown',
+  /** COPY exited 0 but the destination diff found no new exact message. */
+  COPY_SELECTED_NOTHING: 'copy_selected_nothing',
 } as const;
 
 export type ErrorKind = (typeof ERROR_KIND)[keyof typeof ERROR_KIND];
@@ -69,6 +117,14 @@ export const WARNING_KIND = {
    * audit log, unlike a move (see cross-account-mover.ts's header).
    */
   AUDIT_LOG_SKIPPED: 'audit_log_skipped',
+  /** deliver_copy_to_mailbox: the source has no Message-ID, so dedup is impossible. */
+  NO_MESSAGE_ID: 'no_message_id',
+  /** doveadm copy succeeded but the new UID could not be located afterwards. */
+  DEST_UID_UNKNOWN: 'dest_uid_unknown',
+  /** The post-copy search did not identify exactly one new UID. */
+  DEST_UID_AMBIGUOUS: 'dest_uid_ambiguous',
+  /** The copy landed but the flag cleanup failed. */
+  UNREAD_FLAG_FAILED: 'unread_flag_failed',
 } as const;
 
 export type WarningKind = (typeof WARNING_KIND)[keyof typeof WARNING_KIND];

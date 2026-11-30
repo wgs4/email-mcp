@@ -27,6 +27,7 @@ import registerCalendarTools from './calendar.tool.js';
 import registerContactsTools from './contacts.tool.js';
 import registerCrossAccountCopyTool from './cross-account-copy.tool.js';
 import registerCrossAccountMoveTool from './cross-account-move.tool.js';
+import registerDeliverCopyTool from './deliver-copy.tool.js';
 import registerDraftTools from './drafts.tool.js';
 import registerEmailsTools from './emails.tool.js';
 import registerExportTools from './export.tool.js';
@@ -99,6 +100,14 @@ export default function registerAllTools(
     registerDraftTools(server, imapService, smtpService);
     registerCrossAccountMoveTool(server, connections, config);
     registerCrossAccountCopyTool(server, connections, config);
+    // Mailbox delivery can write into ANY allowlisted mailbox, so it is
+    // additionally gated on at least one [mailbox_delivery] method being enabled.
+    if (
+      config.mailboxDelivery?.doveadm?.enabled === true ||
+      config.mailboxDelivery?.masterUser?.enabled === true
+    ) {
+      registerDeliverCopyTool(server, connections, config);
+    }
     registerFolderTools(server, imapService);
     registerTemplateWriteTools(server, templateService, imapService, smtpService);
     registerSchedulerTools(server, schedulerService);
