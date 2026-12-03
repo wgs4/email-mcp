@@ -1,0 +1,752 @@
+#!/usr/bin/python3 -I
+"""Read-only Maildir reader for sudo as vmail.
+
+The mailreader sudo rule runs this fixed program and maildir-index-sweep.
+It does not run find, a shell, or any caller-chosen program. Patterns go to
+grep only as `-e <pattern> --`. Paths must be real Dovecot cur/new files
+under /var/vmail. Nothing here writes, renames, or follows a symlink.
+"""
+import datetime as dt
+import errno
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+ROOT = Path("/var/vmail")
+GREP_BIN = "/usr/bin/grep"
+EX_USAGE = 64
+EX_NOINPUT = 66
+EX_SOFTWARE = 70
+MAX_PATTERN_LEN = 65536
+MAX_DIRS = 2048
+MAX_FILES = 2048
+MAX_BATCH_FILES = 2000
+MAX_BATCH_BYTES = 100_000
+HARD_MAX_READ_BYTES = 512 * 1024 * 1024 + 1
+NAME_LINES_PER_FILE = "400"
+NAME_LINE_PCRE = (
+    r"^(?:[ \t]+|content-(?:type|disposition)[ \t]*:)(?:.*?;)?"
+    r"[ \t]*(?:file)?name(?:\*[0-9]+)?\*?[ \t]*="
+)
+HEADER_FLAGS = ["-a", "-P", "-i", "-o", "-H", "-Z", "-m", "1"]
+LIST_FLAGS = ["-a", "-P", "-i", "-l", "-Z"]
+READ_CHUNK = 65536
+
+DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+USER_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+MAILBOX_RE = re.compile(
+    r"^[a-z0-9._+-]{1,64}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
+)
+DATE_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?$"
+)
+
+_active_child = None
+
+
+class HelperError(Exception):
+    def __init__(self, message, code=EX_USAGE):
+        super().__init__(message)
+        self.code = code
+
+
+def fail(message, code=EX_USAGE):
+    raise HelperError(message, code)
+
+
+def day(value):
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?",
+        value,
+    ):
+        raise ValueError("date")
+    norm = value.replace(" ", "T")
+    # Python 3.8-3.10 fromisoformat rejects HH:MM without seconds.
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", norm):
+        norm += ":00"
+    return dt.datetime.fromisoformat(norm)
+
+
+def has_control(text):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def write_out(data):
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        try:
+            sys.stdout.buffer.close()
+        except Exception:
+            pass
+        raise SystemExit(0)
+
+
+def install_signals():
+    def handler(signum, _frame):
+        # Do not call Popen.wait or Popen.poll here. The main thread may
+        # already hold the child's waitpid lock, and a second wait deadlocks.
+        proc = _active_child
+        if proc is not None and proc.pid:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(proc.pid, sig)
+                except OSError:
+                    break
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, handler)
+
+
+def prepare_root(root):
+    root = Path(root)
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        fail("%s: No such file or directory" % root)
+    except OSError as exc:
+        fail("cannot stat %s: %s" % (root, exc.strerror))
+    if stat.S_ISLNK(info.st_mode):
+        fail("symlink not allowed")
+    if not stat.S_ISDIR(info.st_mode):
+        fail("not a directory")
+    try:
+        return root.resolve(strict=True)
+    except OSError as exc:
+        fail("cannot stat %s: %s" % (root, exc.strerror))
+
+
+def is_real_dir(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
+def entry_real_dir(entry):
+    try:
+        if entry.is_symlink():
+            return False
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def validate_mailbox(mailbox):
+    if not isinstance(mailbox, str) or not MAILBOX_RE.fullmatch(mailbox):
+        fail("invalid mailbox")
+    return mailbox
+
+
+def validate_pattern(pattern):
+    if (
+        not isinstance(pattern, str)
+        or len(pattern) < 1
+        or len(pattern) > MAX_PATTERN_LEN
+        or "\x00" in pattern
+        or "\r" in pattern
+        or "\n" in pattern
+    ):
+        fail("invalid pattern")
+    return pattern
+
+
+def validate_kind(kind):
+    if kind not in ("headers", "full_text", "attachment"):
+        fail("invalid kind")
+    return kind
+
+
+def kind_flags(kind):
+    if kind == "headers":
+        return HEADER_FLAGS
+    return LIST_FLAGS
+
+
+def bound_ns(value):
+    if value == "":
+        return None
+    if not DATE_RE.fullmatch(value):
+        fail("invalid date")
+    try:
+        when = day(value)
+        return int(when.timestamp()) * 10**9
+    except (ValueError, OverflowError, OSError):
+        fail("invalid date")
+
+
+def in_window(info, lo, hi):
+    ns = info.st_mtime_ns
+    if lo is not None and not lo < ns:
+        return False
+    if hi is not None and not ns <= hi:
+        return False
+    return True
+
+
+def reject_segments(rel):
+    if not isinstance(rel, str) or rel.startswith("/") or has_control(rel):
+        fail("invalid path")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        fail("invalid path")
+    return parts
+
+
+def owns_mailbox(parts, expected_mailbox):
+    if expected_mailbox is None:
+        return
+    if ("%s@%s" % (parts[1], parts[0])).lower() != expected_mailbox.lower():
+        fail("mailbox mismatch")
+
+
+def walk_real(root_real, parts, allow_missing=False):
+    def confirmed(path):
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            fail("cannot stat %s: %s" % (path, exc.strerror))
+        if os.path.normpath(str(resolved)) != os.path.normpath(str(path)):
+            fail("symlink not allowed")
+        try:
+            common = os.path.commonpath([str(root_real), str(resolved)])
+        except ValueError:
+            fail("invalid path")
+        if common != str(root_real):
+            fail("invalid path")
+
+    current = root_real
+    deepest_existing = root_real
+    for part in parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            if allow_missing:
+                confirmed(deepest_existing)
+                return None
+            fail("%s: No such file or directory" % current)
+        except OSError as exc:
+            fail("cannot scan %s: %s" % (current, exc.strerror))
+        if stat.S_ISLNK(info.st_mode):
+            fail("symlink not allowed")
+        if not stat.S_ISDIR(info.st_mode):
+            fail("not a directory")
+        deepest_existing = current
+    confirmed(current)
+    return current
+
+
+def validate_rel_dir(root_real, rel, expected_mailbox, allow_missing=False):
+    parts = reject_segments(rel)
+    if len(parts) not in (4, 5):
+        fail("invalid path")
+    if not DOMAIN_RE.fullmatch(parts[0]) or not USER_RE.fullmatch(parts[1]):
+        fail("invalid path")
+    if parts[2] != "Maildir":
+        fail("invalid path")
+    if len(parts) == 5 and (not parts[3].startswith(".") or parts[3] in (".", "..")):
+        fail("invalid path")
+    if parts[-1] not in ("cur", "new"):
+        fail("invalid path")
+    owns_mailbox(parts, expected_mailbox)
+    return walk_real(root_real, parts, allow_missing=allow_missing)
+
+
+def validate_folder(root_real, rel, expected_mailbox, allow_missing=False):
+    parts = reject_segments(rel)
+    if len(parts) not in (3, 4):
+        fail("invalid path")
+    if not DOMAIN_RE.fullmatch(parts[0]) or not USER_RE.fullmatch(parts[1]):
+        fail("invalid path")
+    if parts[2] != "Maildir":
+        fail("invalid path")
+    if len(parts) == 4 and (not parts[3].startswith(".") or parts[3] in (".", "..")):
+        fail("invalid path")
+    owns_mailbox(parts, expected_mailbox)
+    return walk_real(root_real, parts, allow_missing=allow_missing)
+
+
+def validate_rel_file(root_real, rel, expected_mailbox=None, allow_missing_leaf=False, cache=None):
+    parts = reject_segments(rel)
+    if len(parts) not in (5, 6):
+        fail("invalid path")
+    parent_rel = "/".join(parts[:-1])
+    leaf = parts[-1]
+    if cache is not None and parent_rel in cache:
+        parent = cache[parent_rel]
+    else:
+        parent = validate_rel_dir(
+            root_real,
+            parent_rel,
+            expected_mailbox,
+            allow_missing=allow_missing_leaf,
+        )
+        if cache is not None:
+            cache[parent_rel] = parent
+    if parent is None:
+        missing_target = root_real / parent_rel / leaf
+        return None, str(missing_target)
+    target = parent / leaf
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        if allow_missing_leaf:
+            return None, str(target)
+        fail("%s: No such file or directory" % target, EX_NOINPUT)
+    except OSError as exc:
+        fail("cannot stat %s: %s" % (target, exc.strerror))
+    if stat.S_ISLNK(info.st_mode):
+        fail("symlink not allowed")
+    if not stat.S_ISREG(info.st_mode):
+        fail("not a regular file")
+    return target, None
+
+
+def parse_file_syntax(rel, mailbox):
+    parts = reject_segments(rel)
+    if len(parts) not in (5, 6):
+        fail("invalid path")
+    if not DOMAIN_RE.fullmatch(parts[0]) or not USER_RE.fullmatch(parts[1]):
+        fail("invalid path")
+    if parts[2] != "Maildir":
+        fail("invalid path")
+    if len(parts) == 6 and (not parts[3].startswith(".") or parts[3] in (".", "..")):
+        fail("invalid path")
+    if parts[-2] not in ("cur", "new"):
+        fail("invalid path")
+    owns_mailbox(parts, mailbox)
+    return parts
+
+
+def spawn_grep(args):
+    global _active_child
+    try:
+        proc = subprocess.Popen(
+            [GREP_BIN, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            shell=False,
+        )
+    except OSError as exc:
+        fail("cannot run %s: %s" % (GREP_BIN, exc.strerror), EX_SOFTWARE)
+    _active_child = proc
+    try:
+        return proc.wait()
+    finally:
+        _active_child = None
+
+
+def run_grep_batches(files, prefix):
+    saw0 = False
+    saw2 = False
+    batch = []
+    batch_bytes = 0
+
+    def flush():
+        nonlocal saw0, saw2, batch, batch_bytes
+        if not batch:
+            return None
+        rc = spawn_grep(prefix + batch)
+        batch = []
+        batch_bytes = 0
+        if rc < 0:
+            return 128 + (-rc)
+        if rc > 2:
+            return rc
+        if rc == 0:
+            saw0 = True
+        elif rc == 2:
+            saw2 = True
+        return None
+
+    for path in files:
+        size = len(os.fsencode(path)) + 1
+        if batch and (len(batch) >= MAX_BATCH_FILES or batch_bytes + size > MAX_BATCH_BYTES):
+            early = flush()
+            if early is not None:
+                return early
+        batch.append(path)
+        batch_bytes += size
+    early = flush()
+    if early is not None:
+        return early
+    if saw2:
+        return 2
+    if saw0:
+        return 0
+    return 1
+
+
+def finish_grep(rc, had_missing):
+    if rc < 0 or rc > 2:
+        return rc
+    if had_missing or rc == 2:
+        return 2
+    return rc
+
+
+def list_dirs(root):
+    root_real = prepare_root(root)
+    try:
+        domains = list(os.scandir(root_real))
+    except OSError as exc:
+        fail("cannot scan %s: %s" % (root_real, exc.strerror))
+    for domain in domains:
+        if not entry_real_dir(domain) or not DOMAIN_RE.fullmatch(domain.name):
+            continue
+        try:
+            users = list(os.scandir(domain.path))
+        except (PermissionError, FileNotFoundError) as exc:
+            sys.stderr.write("maildir-raw-read: cannot scan %s: %s\n" % (domain.path, exc.strerror))
+            continue
+        except OSError as exc:
+            fail("cannot scan %s: %s" % (domain.path, exc.strerror))
+        for user in users:
+            if not entry_real_dir(user) or not USER_RE.fullmatch(user.name):
+                continue
+            maildir = Path(user.path) / "Maildir"
+            if not is_real_dir(maildir):
+                continue
+            try:
+                children = list(os.scandir(maildir))
+            except (PermissionError, FileNotFoundError) as exc:
+                sys.stderr.write("maildir-raw-read: cannot scan %s: %s\n" % (maildir, exc.strerror))
+                continue
+            except OSError as exc:
+                fail("cannot scan %s: %s" % (maildir, exc.strerror))
+            for child in children:
+                name = child.name
+                if has_control(name):
+                    continue
+                if name in ("cur", "new"):
+                    if entry_real_dir(child):
+                        write_out(os.fsencode(str(maildir / name)) + b"\0")
+                    continue
+                if name in (".", "..") or not name.startswith(".") or not entry_real_dir(child):
+                    continue
+                for sub in ("cur", "new"):
+                    sub_path = Path(child.path) / sub
+                    if is_real_dir(sub_path):
+                        write_out(os.fsencode(str(sub_path)) + b"\0")
+    return 0
+
+
+def collect_search_files(root_real, mailbox, rels, lo, hi):
+    files = []
+    had_missing = False
+    had_error = False
+    for rel in rels:
+        directory = validate_rel_dir(root_real, rel, mailbox, allow_missing=True)
+        if directory is None:
+            sys.stderr.write(
+                "maildir-raw-read: %s: No such file or directory\n" % (root_real / rel)
+            )
+            had_missing = True
+            continue
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as exc:
+            fail("cannot scan %s: %s" % (directory, exc.strerror))
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if has_control(entry.name):
+                continue
+            if lo is not None or hi is not None:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    sys.stderr.write(
+                        "maildir-raw-read: cannot stat %s: %s\n"
+                        % (directory / entry.name, exc.strerror)
+                    )
+                    had_error = True
+                    continue
+                if not stat.S_ISREG(info.st_mode) or not in_window(info, lo, hi):
+                    continue
+            files.append(str(directory / entry.name))
+    return files, had_missing, had_error
+
+
+def cmd_search(root, argv):
+    # argv: prog search mailbox kind since before pattern -- rel...
+    if len(argv) < 9 or argv[7] != "--":
+        fail("usage")
+    mailbox = validate_mailbox(argv[2])
+    kind = validate_kind(argv[3])
+    lo = bound_ns(argv[4])
+    hi = bound_ns(argv[5])
+    pattern = validate_pattern(argv[6])
+    rels = argv[8:]
+    if not rels or len(rels) > MAX_DIRS:
+        fail("invalid directory count")
+    root_real = prepare_root(root)
+    files, had_missing, had_error = collect_search_files(root_real, mailbox, rels, lo, hi)
+    if not files:
+        return 2 if (had_missing or had_error) else 0
+    return finish_grep(
+        run_grep_batches(files, kind_flags(kind) + ["-e", pattern, "--"]),
+        had_missing or had_error,
+    )
+
+
+def parse_mailbox_opt(argv, index):
+    if index < len(argv) and argv[index] == "--mailbox":
+        if index + 1 >= len(argv):
+            fail("usage")
+        return validate_mailbox(argv[index + 1]), index + 2
+    return None, index
+
+
+def take_files(argv, index, with_pattern):
+    if with_pattern:
+        if index + 2 >= len(argv) or argv[index + 2] != "--":
+            fail("missing --")
+        kind = validate_kind(argv[index])
+        pattern = validate_pattern(argv[index + 1])
+        files = argv[index + 3:]
+        return kind, pattern, files
+    if index >= len(argv) or argv[index] != "--":
+        fail("missing --")
+    return None, None, argv[index + 1:]
+
+
+def checked_files(root, rels, mailbox, allow_missing):
+    if not rels or len(rels) > MAX_FILES:
+        fail("invalid file count")
+    root_real = prepare_root(root)
+    cache = {}
+    valid = []
+    had_missing = False
+    for rel in rels:
+        target, missing = validate_rel_file(
+            root_real,
+            rel,
+            expected_mailbox=mailbox,
+            allow_missing_leaf=allow_missing,
+            cache=cache,
+        )
+        if missing is not None:
+            sys.stderr.write("/usr/bin/grep: %s: No such file or directory\n" % missing)
+            had_missing = True
+        else:
+            valid.append(str(target))
+    return valid, had_missing
+
+
+def cmd_grep_files(root, argv):
+    mailbox, index = parse_mailbox_opt(argv, 2)
+    kind, pattern, rels = take_files(argv, index, True)
+    valid, had_missing = checked_files(root, rels, mailbox, True)
+    if not valid:
+        return 2 if had_missing else 1
+    rc = run_grep_batches(valid, kind_flags(kind) + ["-e", pattern, "--"])
+    return finish_grep(rc, had_missing)
+
+
+def cmd_fixed_grep(root, argv, prefix):
+    mailbox, index = parse_mailbox_opt(argv, 2)
+    _kind, _pattern, rels = take_files(argv, index, False)
+    valid, had_missing = checked_files(root, rels, mailbox, True)
+    if not valid:
+        return 2 if had_missing else 1
+    rc = run_grep_batches(valid, prefix)
+    return finish_grep(rc, had_missing)
+
+
+def cmd_headers(root, argv):
+    return cmd_fixed_grep(
+        root,
+        argv,
+        [
+            "-a",
+            "-H",
+            "-Z",
+            "--no-group-separator",
+            "-m",
+            "1",
+            "-B",
+            "1000",
+            "-P",
+            "-e",
+            r"^\r?$",
+            "--",
+        ],
+    )
+
+
+def cmd_attachments(root, argv):
+    return cmd_fixed_grep(
+        root,
+        argv,
+        ["-a", "-H", "-Z", "-i", "-P", "-m", NAME_LINES_PER_FILE, "-e", NAME_LINE_PCRE, "--"],
+    )
+
+
+def cmd_resolve(root, argv):
+    if len(argv) != 4:
+        fail("usage")
+    mailbox = validate_mailbox(argv[2])
+    parts = parse_file_syntax(argv[3], mailbox)
+    folder_rel = "/".join(parts[:-2])
+    base = parts[-1].split(":2,", 1)[0]
+    if not base or has_control(base):
+        fail("invalid path")
+    root_real = prepare_root(root)
+    folder = validate_folder(root_real, folder_rel, mailbox, allow_missing=True)
+    if folder is None:
+        return 0
+    # Reject a symlinked cur or new before emitting any path. A later reject
+    # must not leave a partial match on stdout.
+    scan = []
+    for sub in ("cur", "new"):
+        sub_dir = folder / sub
+        try:
+            info = os.lstat(sub_dir)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            fail("cannot stat %s: %s" % (sub_dir, exc.strerror))
+        if stat.S_ISLNK(info.st_mode):
+            fail("symlink not allowed")
+        if not stat.S_ISDIR(info.st_mode):
+            fail("not a directory")
+        scan.append(sub_dir)
+    for sub_dir in scan:
+        try:
+            entries = list(os.scandir(sub_dir))
+        except OSError as exc:
+            fail("cannot scan %s: %s" % (sub_dir, exc.strerror))
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if has_control(entry.name):
+                continue
+            if entry.name == base or entry.name.startswith(base + ":"):
+                write_out(os.fsencode(str(sub_dir / entry.name)) + b"\0")
+    return 0
+
+
+def cmd_read(root, argv):
+    if len(argv) != 5:
+        fail("usage")
+    mailbox = validate_mailbox(argv[2])
+    raw_max = argv[3]
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", raw_max):
+        fail("invalid max_bytes")
+    max_bytes = int(raw_max)
+    if max_bytes > HARD_MAX_READ_BYTES:
+        fail("invalid max_bytes")
+    parts = parse_file_syntax(argv[4], mailbox)
+    parent_rel = "/".join(parts[:-1])
+    leaf = parts[-1]
+    root_real = prepare_root(root)
+    parent = validate_rel_dir(root_real, parent_rel, mailbox)
+    target = parent / leaf
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        fail("%s: No such file or directory" % target, EX_NOINPUT)
+    except OSError as exc:
+        fail("cannot stat %s: %s" % (target, exc.strerror))
+    if stat.S_ISLNK(info.st_mode):
+        fail("symlink not allowed")
+    if not stat.S_ISREG(info.st_mode):
+        fail("not a regular file")
+    try:
+        fd = os.open(
+            str(target),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail("symlink not allowed")
+        if exc.errno == errno.ENOENT:
+            fail("%s: No such file or directory" % target, EX_NOINPUT)
+        fail(exc.strerror)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            fail("not a regular file")
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(READ_CHUNK, remaining))
+            if not chunk:
+                break
+            write_out(chunk)
+            remaining -= len(chunk)
+    except OSError as exc:
+        fail("cannot read %s: %s" % (target, exc.strerror))
+    finally:
+        os.close(fd)
+    return 0
+
+
+def dispatch(root, argv):
+    if len(argv) < 2:
+        fail("usage")
+    cmd = argv[1]
+    if cmd == "list-dirs":
+        if len(argv) != 2:
+            fail("usage")
+        return list_dirs(root)
+    if cmd == "search":
+        return cmd_search(root, argv)
+    if cmd == "grep-files":
+        return cmd_grep_files(root, argv)
+    if cmd == "headers":
+        return cmd_headers(root, argv)
+    if cmd == "attachments":
+        return cmd_attachments(root, argv)
+    if cmd == "resolve":
+        return cmd_resolve(root, argv)
+    if cmd == "read":
+        return cmd_read(root, argv)
+    fail("unknown command")
+
+
+def execute(root, argv):
+    try:
+        return dispatch(root, argv)
+    except HelperError as exc:
+        sys.stderr.write("maildir-raw-read: %s\n" % exc)
+        return exc.code
+    except Exception as exc:
+        sys.stderr.write("maildir-raw-read: internal error: %s\n" % exc)
+        return EX_SOFTWARE
+
+
+def main(argv=None):
+    install_signals()
+    if argv is None:
+        argv = sys.argv
+    return execute(ROOT, argv)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        try:
+            sys.stdout.buffer.close()
+        except Exception:
+            pass
+        sys.exit(0)

@@ -172,8 +172,19 @@ function messageText(message, full) {
   return full ? `${headers}\n${message.body}` : headers;
 }
 
+function kindOf(args) {
+  if (args[0] === 'search') return args[2];
+  if (args[1] === '--mailbox') return args[3];
+  return args[1];
+}
+
+function afterDash(args) {
+  const cut = args.indexOf('--');
+  return cut >= 0 ? args.slice(cut + 1) : [];
+}
+
 function matches(message, args, flags) {
-  const full = args.includes('-l') && !args.includes('-o');
+  const full = kindOf(args) === 'full_text' || kindOf(args) === 'attachment';
   const blob = messageText(message, full).toLowerCase();
   // Header patterns always contain `.*?`. Only the broad date census wraps
   // the user term as `(?:.*)`.
@@ -191,16 +202,17 @@ function createSyntheticRunner(flags) {
     calls,
     async run(tool, args) {
       calls.push({ tool, args: [...args] });
-      if (tool === 'find' && args.includes('-prune')) {
+      if (tool === 'maildir-raw-read' && args[0] === 'list-dirs') {
         return ok(MESSAGES.map((message) => `${ROOT}/${message.relDir}\0`).join(''));
       }
-      if (tool === 'find' && args.includes('-exec')) {
-        const dirs = args.filter((arg) => arg.startsWith(`${ROOT}/`));
+      if (tool === 'maildir-raw-read' && args[0] === 'search') {
+        const dirs = afterDash(args);
         const hits = MESSAGES.filter(
-          (message) =>
-            dirs.some((dir) => message.path.startsWith(`${dir}/`)) && matches(message, args, flags),
+          (message) => dirs.includes(message.relDir) && matches(message, args, flags),
         );
-        if (args.includes('-o')) return ok(hits.map((message) => `${message.path}\0Subject: hit\n`).join(''));
+        if (args[2] === 'headers') {
+          return ok(hits.map((message) => `${message.path}\0Subject: hit\n`).join(''));
+        }
         return ok(hits.map((message) => `${message.path}\0`).join(''));
       }
       if (tool === 'maildir-index-sweep') {
@@ -219,25 +231,31 @@ function createSyntheticRunner(flags) {
         const body = hits.map((message) => message.path).join('\0');
         return ok(`${body}${body ? '\0' : ''}maildir-index-v1-complete\0`);
       }
-      if (tool === 'grep' && args.includes('-B')) {
+      if (tool === 'maildir-raw-read' && args[0] === 'headers') {
+        const wanted = new Set(afterDash(args));
         const lines = [];
         MESSAGES.forEach((message) => {
-          if (!args.includes(message.path)) return;
+          const rel = message.path.slice(ROOT.length + 1);
+          if (!wanted.has(rel) && !wanted.has(message.path)) return;
           message.headers.forEach((line) => {
             lines.push(`${message.path}\0${line}\n`);
           });
         });
         return ok(lines.join(''));
       }
-      if (tool === 'grep' && args.includes('-m') && args.includes('400')) return ok('');
-      if (tool === 'grep') {
-        const hits = MESSAGES.filter(
-          (message) => args.includes(message.path) && matches(message, args, flags),
-        );
-        if (args.includes('-l')) return ok(hits.map((message) => `${message.path}\0`).join(''));
-        return ok(hits.map((message) => `${message.path}\0Subject: hit\n`).join(''));
+      if (tool === 'maildir-raw-read' && args[0] === 'attachments') return ok('');
+      if (tool === 'maildir-raw-read' && args[0] === 'grep-files') {
+        const files = afterDash(args);
+        const hits = MESSAGES.filter((message) => {
+          const rel = message.path.slice(ROOT.length + 1);
+          return (files.includes(rel) || files.includes(message.path)) && matches(message, args, flags);
+        });
+        if (kindOf(args) === 'headers') {
+          return ok(hits.map((message) => `${message.path}\0Subject: hit\n`).join(''));
+        }
+        return ok(hits.map((message) => `${message.path}\0`).join(''));
       }
-      throw new Error(`unexpected synthetic call ${tool}`);
+      throw new Error(`unexpected synthetic call ${tool} ${args[0] ?? ''}`);
     },
   };
 }
@@ -311,26 +329,41 @@ async function runOnce(MaildirService, flags, indexedSweep, input, runner) {
   return { result, elapsed: result.elapsed_ms ?? performance.now() - started };
 }
 
-function assertIndexedProof(shape, calls) {
-  const sweeps = calls.filter((call) => call.tool === 'maildir-index-sweep');
+function assertIndexedProof(shape, indexedCalls, rawCalls) {
+  const sweeps = indexedCalls.filter((call) => call.tool === 'maildir-index-sweep');
   if (sweeps.length === 0) throw new Error(`${shape.name}: indexed run did not call the helper`);
   const usedFts = sweeps.some((call) => call.args[0] === '--fts');
   if (usedFts !== shape.fts) {
     throw new Error(`${shape.name}: expected fts=${String(shape.fts)} but helper fts=${String(usedFts)}`);
   }
-  if (!shape.fts) return;
-  const confirming = calls.filter(
-    (call) =>
-      call.tool === 'grep' &&
-      call.args.includes(DAVID) &&
-      !call.args.includes('-B') &&
-      !(call.args.includes('-m') && call.args.includes('400')),
+  const indexedSearch = indexedCalls.some(
+    (call) => call.tool === 'maildir-raw-read' && call.args[0] === 'search',
   );
-  if (confirming.length === 0) {
-    throw new Error(`${shape.name}: indexed run did not grep the candidate file`);
+  if (indexedSearch) throw new Error(`${shape.name}: indexed run called maildir-raw-read search`);
+  if (shape.fts) {
+    const davidRel = DAVID.slice(ROOT.length + 1);
+    const confirming = indexedCalls.filter(
+      (call) =>
+        call.tool === 'maildir-raw-read' &&
+        call.args[0] === 'grep-files' &&
+        call.args[1] === '--mailbox' &&
+        call.args.includes(davidRel),
+    );
+    if (confirming.length === 0) {
+      throw new Error(`${shape.name}: indexed run did not confirm the candidate file`);
+    }
+    confirming.forEach((call) => {
+      const files = afterDash(call.args);
+      if (files.length !== 1 || files[0] !== davidRel) {
+        throw new Error(`${shape.name}: confirmation was not limited to the candidate file`);
+      }
+    });
   }
-  if (calls.some((call) => call.args.includes('-exec'))) {
-    throw new Error(`${shape.name}: indexed run fell back to find -exec`);
+  if (rawCalls.some((call) => call.tool === 'maildir-index-sweep')) {
+    throw new Error(`${shape.name}: raw run called maildir-index-sweep`);
+  }
+  if (!rawCalls.some((call) => call.tool === 'maildir-raw-read' && call.args[0] === 'search')) {
+    throw new Error(`${shape.name}: raw run did not call maildir-raw-read search`);
   }
 }
 
@@ -351,7 +384,9 @@ async function measure(MaildirService, flags, makeRunner) {
       const indexed = await runOnce(MaildirService, flags, true, shape.input, indexedRunner);
       indexedSamples.push(indexed.elapsed);
       indexedResult = indexed.result;
-      if (flags.selfTest && i === 0) assertIndexedProof(shape, indexedRunner.calls);
+      if (flags.selfTest && i === 0) {
+        assertIndexedProof(shape, indexedRunner.calls, rawRunner.calls);
+      }
     }
     const parity = JSON.stringify(fingerprint(rawResult)) === JSON.stringify(fingerprint(indexedResult));
     const backendOk = backendsAre(rawResult, 'raw') && backendsAre(indexedResult, 'index');

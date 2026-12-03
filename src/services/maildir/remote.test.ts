@@ -36,25 +36,36 @@ describe('shQuote', () => {
 
 describe('buildRemoteCommand', () => {
   it('builds the only allowed shape', () => {
-    expect(buildRemoteCommand('vmail', 'grep', ['-l', 'x y', '--', '/var/vmail/a'])).toBe(
-      "LC_ALL=C sudo -n -u 'vmail' '/usr/bin/grep' '-l' 'x y' '--' '/var/vmail/a'",
+    expect(
+      buildRemoteCommand('vmail', 'maildir-raw-read', [
+        'read',
+        'a@b.com',
+        '2',
+        'd/u/Maildir/cur/m',
+      ]),
+    ).toBe(
+      "LC_ALL=C sudo -n -u 'vmail' '/usr/local/libexec/maildir-raw-read' 'read' 'a@b.com' '2' 'd/u/Maildir/cur/m'",
+    );
+    expect(buildRemoteCommand('vmail', 'maildir-index-sweep', ['--fts', 'headers'])).toBe(
+      "LC_ALL=C sudo -n -u 'vmail' '/usr/local/libexec/maildir-index-sweep' '--fts' 'headers'",
     );
   });
 
-  it('allows only the raw readers and the fixed index helper', () => {
-    expect([...REMOTE_TOOLS]).toEqual(['find', 'grep', 'head', 'maildir-index-sweep']);
-    expect(() => buildRemoteCommand('vmail', 'rm' as never, [])).toThrow(/not allowed/);
-    expect(() => buildRemoteCommand('vmail', 'cat' as never, [])).toThrow(/not allowed/);
+  it('allows only the two fixed helpers', () => {
+    expect([...REMOTE_TOOLS]).toEqual(['maildir-raw-read', 'maildir-index-sweep']);
+    for (const tool of ['find', 'grep', 'head', 'rm', 'cat'] as const) {
+      expect(() => buildRemoteCommand('vmail', tool as never, [])).toThrow(/not allowed/);
+    }
   });
 
   it('refuses a strange sudo user', () => {
-    expect(() => buildRemoteCommand('root; id', 'grep', [])).toThrow(/sudo user/);
+    expect(() => buildRemoteCommand('root; id', 'maildir-raw-read', [])).toThrow(/sudo user/);
   });
 
   it('keeps an injection attempt inside one quoted argument', () => {
-    const cmd = buildRemoteCommand('vmail', 'grep', ["x'; touch /tmp/pwn; echo '"]);
+    const cmd = buildRemoteCommand('vmail', 'maildir-raw-read', ["x'; touch /tmp/pwn; echo '"]);
     expect(cmd).toBe(
-      "LC_ALL=C sudo -n -u 'vmail' '/usr/bin/grep' 'x'\\''; touch /tmp/pwn; echo '\\'''",
+      "LC_ALL=C sudo -n -u 'vmail' '/usr/local/libexec/maildir-raw-read' 'x'\\''; touch /tmp/pwn; echo '\\'''",
     );
   });
 });

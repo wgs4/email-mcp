@@ -1,25 +1,27 @@
 /**
- * MaildirService — read-only search and read of the raw Dovecot Maildir store
+ * MaildirService: read-only search and read of the raw Dovecot Maildir store
  * on the mail server, over SSH (see docs/maildir-search.md).
  *
  * Search pipeline:
- *   1. Discover folder dirs (`find -prune`), cached 5 min; filter by the
- *      config allow/deny lists and the caller's domain/user/folder scope.
+ *   1. Discover folder dirs (`maildir-raw-read list-dirs`), cached 5 min;
+ *      filter by the config allow/deny lists and the caller's scope.
  *   2. Primary pass, one ssh call per mailbox (bounded concurrency). With
  *      indexed_sweep, a date census or an ASCII word/amount search calls
- *      maildir-index-sweep first. Text hits are confirmed with grep on those
- *      files only. Every other query, and any index failure, uses:
- *        find <dirs> -maxdepth 1 -type f [-newermt A] [! -newermt B]
- *             -exec grep ... {} +
+ *      maildir-index-sweep first. Text hits are confirmed with
+ *      `maildir-raw-read grep-files` on those files only. Every other query,
+ *      and any index failure, uses `maildir-raw-read search` on the mailbox
+ *      directories.
  *   3. Sort candidates newest first (file-name delivery time).
- *   4. In batches: secondary remote filters (`grep -l` on the batch), then a
- *      header fetch (`grep -m1 -B1000 '^\r?$'`) for local verification and
- *      display, until max_results verified hits.
+ *   4. In batches: secondary remote filters (`grep-files`), then a header
+ *      fetch (`headers`) for local verification and display, until
+ *      max_results verified hits.
  *   5. Cache the verified rows (10 min) so paging does not re-scan.
- *   6. Attachment names for the returned page only.
+ *   6. Attachment names for the returned page only (`attachments`).
  *
  * Every remote call has a deadline and a byte cap. Anything cut short is
- * reported in `partial_reasons` and `complete: false` — never as "no hits".
+ * reported in `partial_reasons` and `complete: false`, never as "no hits".
+ * Both helpers are anchored to /var/vmail. Any other maildir.root fails
+ * before a search or a read.
  */
 
 import { lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
@@ -43,7 +45,6 @@ import {
 } from './mime.js';
 import type { MaildirDir, MaildirFile } from './paths.js';
 import {
-  escapeFindGlob,
   fromAbsolute,
   globToRegExp,
   isMailboxAllowed,
@@ -148,7 +149,6 @@ const RESULT_CACHE_MAX = 10;
 const VERIFY_BATCH = 150;
 const SECONDARY_BATCH = 400;
 const PAGE_FETCH_TIMEOUT_MS = 90_000;
-const NAME_LINES_PER_FILE = 400;
 const DEFAULT_MAX_HTML_CHARS = 500_000;
 const HARD_MAX_HTML_CHARS = 2_000_000;
 
@@ -286,13 +286,18 @@ async function pool<T, R>(
   return { done, skipped };
 }
 
-const TOOL_ERROR_LINE = /^(?:\/usr\/bin\/)?(?:find|grep|head): /;
+const TOOL_PREFIX =
+  '(?:(?:\\/usr\\/bin\\/)?(?:find|grep|head)|(?:\\/usr\\/local\\/libexec\\/)?maildir-raw-read)';
+const TOOL_ERROR_LINE = new RegExp(`^${TOOL_PREFIX}: `);
+const TOOL_MISSING_LINE = new RegExp(
+  `^${TOOL_PREFIX}: (?:‘|')?(.*?)(?:’|')?: No such file or directory$`,
+);
 
 /**
- * Classify remote stderr. `find:`/`grep:` lines are real errors (files not
- * read), except "No such file or directory" (a message renamed or moved by a
- * flag change while we searched). Other lines (ssh notices, login banners)
- * are kept as notes only. `missing` holds the absolute paths that vanished.
+ * Classify remote stderr. Tool error lines are real errors (files not read),
+ * except "No such file or directory" (a message renamed or moved by a flag
+ * change while we searched). Other lines (ssh notices, login banners) are
+ * kept as notes only. `missing` holds the absolute paths that vanished.
  */
 function grepStderrIssues(stderr: string): {
   vanished: number;
@@ -311,11 +316,8 @@ function grepStderrIssues(stderr: string): {
       notes.push(l.slice(0, 300));
     } else if (l.endsWith(': No such file or directory')) {
       vanished += 1;
-      const m =
-        /^(?:\/usr\/bin\/)?(?:find|grep|head): (?:‘|')?(.*?)(?:’|')?: No such file or directory$/.exec(
-          l,
-        );
-      if (m) missing.add(m[1]);
+      const m = TOOL_MISSING_LINE.exec(l);
+      if (m?.[1]) missing.add(m[1]);
     } else {
       other.push(l.slice(0, 300));
     }
@@ -324,9 +326,9 @@ function grepStderrIssues(stderr: string): {
 }
 
 /**
- * A remote command that ended without our kill and with an exit code that
- * find/grep/head never use for "no match" (0/1, grep error 2) was killed or
- * crashed on the server (signal, OOM): its output may be incomplete.
+ * A remote command that ended without our kill and with an exit code above
+ * grep's "no match" (0), "no hit" (1) and "error" (2) was killed or crashed
+ * on the server (signal, OOM, helper rejection): its output may be incomplete.
  */
 function abnormalExit(res: RemoteRunResult): string | null {
   if (res.timedOut || res.truncated) return null;
@@ -335,19 +337,12 @@ function abnormalExit(res: RemoteRunResult): string | null {
   return null;
 }
 
-/**
- * find(1) ends `-exec` at an argument that is exactly ";" or "{}" followed by
- * "+", and substitutes "{}". A pattern argument must never be one of those.
- */
-function assertExecSafe(args: string[]): void {
-  args.forEach((a) => {
-    if (a === ';' || a === '+' || a.includes('{}')) {
-      throw new MaildirInputError(
-        'The search pattern contains "{}" or is ";" / "+", which find -exec cannot pass safely. ' +
-          'Rephrase it (in a regex write \\{\\} for literal braces).',
-      );
-    }
-  });
+/** Pass `--mailbox` only when every path in the batch belongs to one mailbox. */
+function mailboxFlag(mailboxes: string[]): string[] {
+  const unique = new Set(mailboxes);
+  if (unique.size !== 1) return [];
+  const mailbox = [...unique][0];
+  return mailbox ? ['--mailbox', mailbox] : [];
 }
 
 function headerMatches(h: HeaderMap, field: HeaderField, match: (v: string) => boolean): boolean {
@@ -433,38 +428,35 @@ export default class MaildirService {
   // Discovery
   // -------------------------------------------------------------------------
 
+  /** The read-only helpers are installed against /var/vmail and ignore other roots. */
+  private assertHelperRoot(): void {
+    if (this.config.root !== '/var/vmail') {
+      throw new MaildirInputError(
+        'maildir.root must be /var/vmail when using the read-only server helpers.',
+      );
+    }
+  }
+
   /** All allowed cur/new dirs on the server (cached). */
   async listDirs(deadline: number): Promise<MaildirDir[]> {
+    this.assertHelperRoot();
     if (this.discovery && Date.now() - this.discovery.at < DISCOVERY_TTL_MS) {
       return this.discovery.dirs;
     }
-    const res = await this.runner.run(
-      'find',
-      [
-        this.config.root,
-        '-mindepth',
-        '4',
-        '-maxdepth',
-        '5',
-        '-type',
-        'd',
-        '(',
-        '-name',
-        'cur',
-        '-o',
-        '-name',
-        'new',
-        ')',
-        '-prune',
-        '-printf',
-        '%p\\0',
-      ],
-      { timeoutMs: Math.max(1000, deadline - Date.now()), maxBytes: this.config.maxOutputBytes },
-    );
+    const res = await this.runner.run('maildir-raw-read', ['list-dirs'], {
+      timeoutMs: Math.max(1000, deadline - Date.now()),
+      maxBytes: this.config.maxOutputBytes,
+    });
     assertRemoteOk(res);
     if (res.timedOut || res.truncated) {
       throw new MaildirRemoteError(
         'Listing the mail folders did not finish (timeout or output cap). Nothing was searched.',
+        'ssh_failed',
+      );
+    }
+    if (res.exitCode !== 0) {
+      throw new MaildirRemoteError(
+        `Listing the mail folders failed: ${firstLine(res.stderr) || `exit ${String(res.exitCode)}`}`,
         'ssh_failed',
       );
     }
@@ -709,8 +701,6 @@ export default class MaildirService {
     } else {
       throw new MaildirInputError('No search criteria.');
     }
-    // Input problem → refuse before anything is scanned (not a per-mailbox failure).
-    assertExecSafe(MaildirService.grepArgs(primary, p.regex));
     if (p.attachment && primary.kind !== 'attachment') {
       secondary.push({ kind: 'attachment', term: p.attachment, fields: [] });
     }
@@ -964,20 +954,27 @@ export default class MaildirService {
   private async confirmCandidates(
     pass: Pass,
     regex: boolean,
+    mailbox: string,
     candidatePaths: string[],
     deadline: number,
   ): Promise<Buffer | null> {
-    const grepBaseArgs = MaildirService.grepArgs(pass, regex);
+    const pattern = MaildirService.passPattern(pass, regex);
+    const relPaths = candidatePaths.map((abs) => fromAbsolute(this.config.root, abs) ?? '');
+    if (relPaths.some((rel) => !parseFile(rel))) return null;
     const chunks: Buffer[] = [];
-    for (let i = 0; i < candidatePaths.length; i += SECONDARY_BATCH) {
-      const slice = candidatePaths.slice(i, i + SECONDARY_BATCH);
+    for (let i = 0; i < relPaths.length; i += SECONDARY_BATCH) {
+      const slice = relPaths.slice(i, i + SECONDARY_BATCH);
       const rem = deadline - Date.now();
       if (rem < 1000) return null;
       // eslint-disable-next-line no-await-in-loop
-      const gRes = await this.runner.run('grep', [...grepBaseArgs, ...slice], {
-        timeoutMs: rem,
-        maxBytes: this.config.maxOutputBytes,
-      });
+      const gRes = await this.runner.run(
+        'maildir-raw-read',
+        ['grep-files', '--mailbox', mailbox, pass.kind, pattern, '--', ...slice],
+        {
+          timeoutMs: rem,
+          maxBytes: this.config.maxOutputBytes,
+        },
+      );
       if (
         (gRes.exitCode !== 0 && gRes.exitCode !== 1) ||
         gRes.stderr ||
@@ -1034,7 +1031,13 @@ export default class MaildirService {
           indexedCandidates: 0,
         };
       }
-      const stdout = await this.confirmCandidates(pass, regex, candidatePaths, deadline);
+      const stdout = await this.confirmCandidates(
+        pass,
+        regex,
+        dirs[0].mailbox,
+        candidatePaths,
+        deadline,
+      );
       if (!stdout) return null;
       return {
         stdout,
@@ -1050,7 +1053,7 @@ export default class MaildirService {
     }
   }
 
-  /** find + grep over one mailbox's dirs. */
+  /** Raw search of one mailbox, after the index attempt. */
   private async runPrimary(
     dirs: MaildirDir[],
     pass: Pass,
@@ -1061,52 +1064,32 @@ export default class MaildirService {
   ): Promise<PrimaryResult> {
     const indexed = await this.indexedSweep(dirs, pass, regex, since, before, deadline);
     if (indexed) return indexed;
-    const args: string[] = dirs.map((d) => toAbsolute(this.config.root, d.rel));
-    args.push('-maxdepth', '1', '-type', 'f');
-    if (since) args.push('-newermt', since);
-    if (before) args.push('!', '-newermt', before);
-    const grepArgs = MaildirService.grepArgs(pass, regex);
-    assertExecSafe(grepArgs);
-    args.push('-exec', '/usr/bin/grep', ...grepArgs, '{}', '+');
-    const res = await this.runner.run('find', args, {
-      timeoutMs: Math.max(1000, deadline - Date.now()),
-      maxBytes: this.config.maxOutputBytes,
-    });
+    const res = await this.runner.run(
+      'maildir-raw-read',
+      [
+        'search',
+        dirs[0].mailbox,
+        pass.kind,
+        since ?? '',
+        before ?? '',
+        MaildirService.passPattern(pass, regex),
+        '--',
+        ...dirs.map((d) => d.rel),
+      ],
+      {
+        timeoutMs: Math.max(1000, deadline - Date.now()),
+        maxBytes: this.config.maxOutputBytes,
+      },
+    );
     assertRemoteOk(res);
     return res;
   }
 
-  /** grep options + pattern(s) for a pass, ending with `--`. */
-  static grepArgs(pass: Pass, regex: boolean): string[] {
-    if (pass.kind === 'headers') {
-      return [
-        '-a',
-        '-P',
-        '-i',
-        '-o',
-        '-H',
-        '-Z',
-        '-m',
-        '1',
-        '-e',
-        headerSearchPcre(pass.fields, pass.term, regex),
-        '--',
-      ];
-    }
-    if (pass.kind === 'full_text') {
-      // Fixed terms are byte-escaped PCRE (never ";", "+" or "{}" — safe in find -exec).
-      return ['-a', '-P', '-i', '-l', '-Z', '-e', termPcre(pass.term, regex), '--'];
-    }
-    return [
-      '-a',
-      '-P',
-      '-i',
-      '-l',
-      '-Z',
-      '-e',
-      attachmentNamePcre(NAME_LINE_PCRE, pass.term, regex),
-      '--',
-    ];
+  /** PCRE passed to maildir-raw-read. The helper sends it as `grep -e pattern --`. */
+  static passPattern(pass: Pass, regex: boolean): string {
+    if (pass.kind === 'headers') return headerSearchPcre(pass.fields, pass.term, regex);
+    if (pass.kind === 'attachment') return attachmentNamePcre(NAME_LINE_PCRE, pass.term, regex);
+    return termPcre(pass.term, regex);
   }
 
   private collectCandidates(
@@ -1154,10 +1137,14 @@ export default class MaildirService {
       for (let i = 0; i < kept.length; i += SECONDARY_BATCH) {
         const chunk = kept.slice(i, i + SECONDARY_BATCH);
         const res = await this.runner.run(
-          'grep',
+          'maildir-raw-read',
           [
-            ...MaildirService.grepArgs(pass, regex),
-            ...chunk.map((c) => toAbsolute(this.config.root, c.file.rel)),
+            'grep-files',
+            ...mailboxFlag(chunk.map((c) => c.file.mailbox)),
+            pass.kind,
+            MaildirService.passPattern(pass, regex),
+            '--',
+            ...chunk.map((c) => c.file.rel),
           ],
           {
             timeoutMs: Math.max(1000, deadline - Date.now()),
@@ -1198,27 +1185,21 @@ export default class MaildirService {
     const out = new Map<string, HeaderMap>();
     if (files.length === 0) return out;
     const res = await this.runner.run(
-      'grep',
-      [
-        '-a',
-        '-H',
-        '-Z',
-        '--no-group-separator',
-        '-m',
-        '1',
-        '-B',
-        '1000',
-        '-P',
-        '-e',
-        '^\\r?$',
-        '--',
-        ...files.map((f) => toAbsolute(this.config.root, f.rel)),
-      ],
+      'maildir-raw-read',
+      ['headers', ...mailboxFlag(files.map((f) => f.mailbox)), '--', ...files.map((f) => f.rel)],
       { timeoutMs: Math.max(1000, deadline - Date.now()), maxBytes: this.config.maxOutputBytes },
     );
     assertRemoteOk(res);
     if (res.timedOut || res.truncated) {
       partialReasons.push('Reading message headers did not finish (time or output limit).');
+    }
+    const issues = grepStderrIssues(res.stderr);
+    if (issues.other.length > 0) {
+      partialReasons.push(`Reading message headers: server reported errors: ${issues.other[0]}`);
+    }
+    const abnormal = abnormalExit(res);
+    if (abnormal) {
+      partialReasons.push(`Reading message headers: ${abnormal}; some matches may be missing.`);
     }
     const lines = new Map<string, string[]>();
     const wanted = new Set(files.map((f) => toAbsolute(this.config.root, f.rel)));
@@ -1246,20 +1227,8 @@ export default class MaildirService {
     if (need.length === 0) return;
     try {
       const res = await this.runner.run(
-        'grep',
-        [
-          '-a',
-          '-H',
-          '-Z',
-          '-i',
-          '-P',
-          '-m',
-          String(NAME_LINES_PER_FILE),
-          '-e',
-          NAME_LINE_PCRE,
-          '--',
-          ...need.map((r) => toAbsolute(this.config.root, r.id)),
-        ],
+        'maildir-raw-read',
+        ['attachments', ...mailboxFlag(need.map((r) => r.mailbox)), '--', ...need.map((r) => r.id)],
         { timeoutMs: PAGE_FETCH_TIMEOUT_MS, maxBytes: this.config.maxOutputBytes },
       );
       assertRemoteOk(res);
@@ -1300,30 +1269,25 @@ export default class MaildirService {
 
   /** Resolve an id to the file's CURRENT name (flags may have changed). */
   private async resolve(id: string): Promise<MaildirFile> {
+    this.assertHelperRoot();
     const file = validateMessageId(this.config, id);
-    const folderBase = `${file.domain}/${file.user}/Maildir${file.folderDir ? `/${file.folderDir}` : ''}`;
-    const dirsAbs = ['cur', 'new'].map((s) => toAbsolute(this.config.root, `${folderBase}/${s}`));
-    const base = escapeFindGlob(file.base);
-    const res = await this.runner.run(
-      'find',
-      [
-        ...dirsAbs,
-        '-maxdepth',
-        '1',
-        '-type',
-        'f',
-        '(',
-        '-name',
-        base,
-        '-o',
-        '-name',
-        `${base}:*`,
-        ')',
-        '-print0',
-      ],
-      { timeoutMs: 60_000, maxBytes: 64 * 1024 },
-    );
+    const res = await this.runner.run('maildir-raw-read', ['resolve', file.mailbox, file.rel], {
+      timeoutMs: 60_000,
+      maxBytes: 64 * 1024,
+    });
     assertRemoteOk(res);
+    if (res.timedOut || res.truncated) {
+      throw new MaildirRemoteError(
+        'Resolving the message did not finish (timeout or output cap).',
+        'ssh_failed',
+      );
+    }
+    if (res.exitCode !== 0) {
+      throw new MaildirRemoteError(
+        `Resolving the message failed: ${firstLine(res.stderr) || `exit ${String(res.exitCode)}`}`,
+        'ssh_failed',
+      );
+    }
     const found = splitNulList(res.stdout)
       .map((abs) => fromAbsolute(this.config.root, abs))
       .map((rel) => (rel ? parseFile(rel) : null))
@@ -1340,8 +1304,8 @@ export default class MaildirService {
   private async readMessage(file: MaildirFile): Promise<{ raw: Buffer; truncated: boolean }> {
     const cap = this.config.maxMessageBytes;
     const res = await this.runner.run(
-      'head',
-      ['-c', String(cap + 1), '--', toAbsolute(this.config.root, file.rel)],
+      'maildir-raw-read',
+      ['read', file.mailbox, String(cap + 1), file.rel],
       { timeoutMs: 120_000, maxBytes: cap + 1 },
     );
     assertRemoteOk(res);

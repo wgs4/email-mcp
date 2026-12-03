@@ -166,7 +166,8 @@ class FakeRunner implements RemoteRunner {
 
   // eslint-disable-next-line class-methods-use-this
   primary: (args: string[]) => RemoteRunResult = (args) => {
-    const paths = args.filter((a) => a.startsWith(`${ROOT}/`));
+    const sep = args.indexOf('--');
+    const paths = sep >= 0 ? args.slice(sep + 1) : args;
     const out: string[] = [];
     if (paths.some((p) => p.includes('/justin/'))) {
       out.push(`${JUSTIN_HIT}\u0000Subject:  ***SPAM***  Re:PO208780\n`);
@@ -189,30 +190,42 @@ class FakeRunner implements RemoteRunner {
     expect(REMOTE_TOOLS).toContain(tool);
     expect(() => buildRemoteCommand('vmail', tool, args)).not.toThrow();
     this.calls.push({ tool, args });
-    if (tool === 'find' && args.includes('-prune')) {
-      return res(DIRS.map((d) => `${ROOT}/${d}\u0000`).join(''));
+    if (tool === 'maildir-index-sweep') {
+      throw new Error('maildir-index-sweep must be stubbed by the test');
     }
-    if (tool === 'find' && args.includes('-exec')) return this.primary(args);
-    if (tool === 'find' && args.includes('-print0')) {
-      const base = args[args.indexOf('-name') + 1].replace(/\\/g, '');
-      const hit = [JUSTIN_HIT, LISA_HIT].find((p) => p.split('/').pop()?.startsWith(base));
+    if (tool !== 'maildir-raw-read') throw new Error(`unexpected call ${tool}`);
+    const sub = args[0];
+    const after = args.slice(args.indexOf('--') + 1);
+    const abs = (rel: string): string => (rel.startsWith('/') ? rel : `${ROOT}/${rel}`);
+    if (sub === 'list-dirs') return res(DIRS.map((d) => `${ROOT}/${d}\u0000`).join(''));
+    if (sub === 'search') return this.primary(args);
+    if (sub === 'grep-files') {
+      const kind = args[1] === '--mailbox' ? args[3] : args[1];
+      const files = after.map(abs);
+      if (kind === 'attachment' || kind === 'full_text') {
+        return res(files.includes(JUSTIN_HIT) ? `${JUSTIN_HIT}\u0000` : '');
+      }
+      if (kind === 'headers') {
+        // Header confirmation. A Received-only continuation is not a real hit.
+        const paths = files.filter((p) => HEADERS[p] && p !== JUSTIN_FALSE);
+        return res(paths.map((p) => `${p}\u0000Subject: confirmed\n`).join(''));
+      }
+      throw new Error(`unexpected grep-files kind ${String(kind)}`);
+    }
+    if (sub === 'headers') return res(nulLines(HEADERS, after.map(abs)));
+    if (sub === 'attachments') return res(nulLines(NAME_LINES, after.map(abs)));
+    if (sub === 'resolve') {
+      const mailbox = args[1] ?? '';
+      const user = mailbox.split('@')[0] ?? '';
+      const leaf = args[2]?.split('/').pop() ?? '';
+      const base = leaf.split(':2,')[0] ?? '';
+      const hit = [JUSTIN_HIT, LISA_HIT].find(
+        (p) => p.includes(`/${user}/`) && (p.split('/').pop()?.startsWith(base) ?? false),
+      );
       return res(hit ? `${hit}\u0000` : '');
     }
-    if (tool === 'grep' && args.includes('-B')) return res(nulLines(HEADERS, args));
-    if (tool === 'grep' && args.includes('-m') && args.includes('400')) {
-      return res(nulLines(NAME_LINES, args));
-    }
-    if (tool === 'grep' && args.includes('-l')) {
-      // secondary attachment filter, or full-text confirmation of index candidates
-      return res(args.includes(JUSTIN_HIT) ? `${JUSTIN_HIT}\u0000` : '');
-    }
-    if (tool === 'grep' && args.includes('-o')) {
-      // Header confirmation. A Received-only continuation is not a real hit.
-      const paths = args.filter((a) => HEADERS[a] && a !== JUSTIN_FALSE);
-      return res(paths.map((p) => `${p}\u0000Subject: confirmed\n`).join(''));
-    }
-    if (tool === 'head') return res(Buffer.from(this.message, 'utf-8'));
-    throw new Error(`unexpected call ${tool} ${args.join(' ')}`);
+    if (sub === 'read') return res(Buffer.from(this.message, 'utf-8'));
+    throw new Error(`unexpected maildir-raw-read ${args.join(' ')}`);
   };
 }
 
@@ -263,22 +276,20 @@ describe('MaildirService.search', () => {
       since: '2025-03-01',
       before: '2025-04-01',
     });
-    const primary = runner.calls.find((c) => c.args.includes('-exec'));
-    expect(primary?.args).toEqual(
-      expect.arrayContaining([
-        '-newermt',
-        '2025-03-01',
-        '!',
-        '-newermt',
-        '2025-04-01',
-        '-m',
-        '1',
-        '-o',
-      ]),
-    );
-    expect(
-      primary?.args.filter((a) => a.startsWith(ROOT)).every((a) => a.includes('/justin/')),
-    ).toBe(true);
+    const primary = runner.calls.find((c) => c.args[0] === 'search');
+    expect(primary?.args.slice(0, 5)).toEqual([
+      'search',
+      'justin@wgsusa.com',
+      'headers',
+      '2025-03-01',
+      '2025-04-01',
+    ]);
+    expect(primary?.args[5]).toContain('(?=\\r?$)');
+    expect(primary?.args[5]).toContain('PO208780');
+    expect(primary?.args[6]).toBe('--');
+    const dirs = primary?.args.slice(7) ?? [];
+    expect(dirs.length).toBeGreaterThan(0);
+    expect(dirs.every((a) => a.includes('/justin/') && !a.startsWith('/'))).toBe(true);
   });
 
   it('applies attachment_name as a remote filter', async () => {
@@ -291,12 +302,12 @@ describe('MaildirService.search', () => {
     const { svc, runner } = make();
     const p1 = await svc.search({ query: 'PO208780', limit: 2 });
     expect(p1.next_offset).toBe(2);
-    const scans = runner.calls.filter((c) => c.args.includes('-exec')).length;
+    const scans = runner.calls.filter((c) => c.args[0] === 'search').length;
     const p2 = await svc.search({ query: 'PO208780', limit: 2, offset: 2 });
     expect(p2.from_cache).toBe(true);
     expect(p2.returned).toBe(1);
     expect(p2.next_offset).toBeNull();
-    expect(runner.calls.filter((c) => c.args.includes('-exec')).length).toBe(scans);
+    expect(runner.calls.filter((c) => c.args[0] === 'search').length).toBe(scans);
   });
 
   it('reports a timed-out mailbox as partial, never as complete', async () => {
@@ -344,6 +355,28 @@ describe('MaildirService.search', () => {
     expect(r.warnings.join(' ')).toMatch(/renamed or moved/);
   });
 
+  it('treats maildir-raw-read stderr as a partial error and a missing file as vanished', async () => {
+    const runner = new FakeRunner();
+    runner.primary = (args) =>
+      args.some((a) => a.includes('/lisa/'))
+        ? res('', {
+            stderr:
+              '/usr/local/libexec/maildir-raw-read: /var/vmail/x: No such file or directory\n',
+          })
+        : res('', { stderr: 'maildir-raw-read: permission denied while reading\n' });
+    const { svc } = make(runner);
+    const r = await svc.search({ query: 'x' });
+    expect(r.complete).toBe(false);
+    expect(r.partial_reasons.join(' ')).toMatch(/permission denied while reading/);
+    expect(r.warnings.join(' ')).toMatch(/renamed or moved/);
+  });
+
+  it('refuses a maildir root other than /var/vmail', async () => {
+    const { svc, runner } = make(undefined, { root: '/tmp/mail' });
+    await expect(svc.search({ query: 'x' })).rejects.toThrow(/maildir.root must be \/var\/vmail/);
+    expect(runner.calls).toHaveLength(0);
+  });
+
   it('does not cache partial results', async () => {
     const runner = new FakeRunner();
     runner.primary = () => res('', { timedOut: true, exitCode: null });
@@ -357,11 +390,11 @@ describe('MaildirService.search', () => {
     const { svc, runner } = make(undefined, { excludedUsers: ['justin@wgsusa.com'] });
     await svc.search({ query: 'x', domains: ['wgsusa.com'], folders: ['INBOX', 'sp*'] });
     const scanned = runner.calls
-      .filter((c) => c.args.includes('-exec'))
-      .flatMap((c) => c.args.filter((a) => a.startsWith(ROOT)));
+      .filter((c) => c.args[0] === 'search')
+      .flatMap((c) => c.args.slice(c.args.indexOf('--') + 1));
     expect(scanned.sort()).toEqual([
-      `${ROOT}/wgsusa.com/lisa/Maildir/.spam/cur`,
-      `${ROOT}/wgsusa.com/lisa/Maildir/cur`,
+      'wgsusa.com/lisa/Maildir/.spam/cur',
+      'wgsusa.com/lisa/Maildir/cur',
     ]);
   });
 
@@ -389,36 +422,33 @@ describe('MaildirService.search', () => {
   it('full_text uses a byte-escaped PCRE with every term variant', async () => {
     const { svc, runner } = make();
     await svc.search({ query: '外形图', mode: 'full_text', users: ['lisa'] });
-    const primary = runner.calls.find((c) => c.args.includes('-exec'));
-    expect(primary?.args).toEqual(expect.arrayContaining(['-P', '-l']));
-    const pattern = primary?.args[primary.args.indexOf('-e') + 1] ?? '';
+    const primary = runner.calls.find((c) => c.args[0] === 'search');
+    expect(primary?.args[2]).toBe('full_text');
+    const pattern = primary?.args[5] ?? '';
     expect(pattern).toContain('\\xe5\\xa4\\x96'); // raw UTF-8
     expect(pattern).toContain('\\x3dE5\\x3dA4\\x3d96'); // Q-encoded
     expect(pattern).toContain('\\x25E5\\x25A4\\x2596'); // %-encoded
   });
 
   it.each([
-    ';',
-    '+',
-    '{}',
-    'a{}b',
-  ])('never lets a fixed term end or alter find -exec (%j)', async (term) => {
+    { term: '-delete', regex: false },
+    { term: '--help', regex: false },
+    { term: '-f /etc/passwd', regex: false },
+    { term: ';', regex: false },
+    { term: '+', regex: false },
+    { term: '{}', regex: false },
+    { term: 'a{}', regex: true },
+  ])('passes $term to maildir-raw-read without find -exec', async ({ term, regex }) => {
     const { svc, runner } = make();
-    await svc.search({ query: term, mode: 'full_text', users: ['lisa'] });
-    const primary = runner.calls.find((c) => c.args.includes('-exec'));
-    const execArgs = primary?.args.slice(primary.args.indexOf('-exec') + 1) ?? [];
-    // Only the final placeholder may be "{}" and only the last arg "+".
-    expect(execArgs.slice(-2)).toEqual(['{}', '+']);
-    expect(execArgs.slice(0, -2).some((a) => a === ';' || a === '+' || a.includes('{}'))).toBe(
-      false,
-    );
-  });
-
-  it('refuses a regex that would put "{}" into find -exec', async () => {
-    const { svc } = make();
-    await expect(
-      svc.search({ query: 'a{}', regex: true, mode: 'full_text', users: ['lisa'] }),
-    ).rejects.toThrow(/find -exec/);
+    await svc.search({ query: term, regex, mode: 'full_text', users: ['lisa'] });
+    const primary = runner.calls.find((c) => c.args[0] === 'search');
+    expect(primary?.tool).toBe('maildir-raw-read');
+    expect(primary?.args[2]).toBe('full_text');
+    expect(primary?.args[6]).toBe('--');
+    expect(primary?.args.some((a) => a === '-exec' || a === 'find' || a === '{}')).toBe(false);
+    const pattern = primary?.args[5] ?? '';
+    if (regex) expect(pattern).toContain('a{}');
+    else expect(pattern.length).toBeGreaterThan(0);
   });
 
   it('a failing mailbox is reported as not searched; the others still return', async () => {
@@ -445,6 +475,46 @@ describe('MaildirService.search', () => {
     expect(r.partial_reasons.join(' ')).toMatch(/abnormally \(exit 137\)/);
   });
 
+  it.each([
+    64, 137,
+  ])('an abnormal maildir-raw-read headers exit %s marks the search partial', async (exitCode) => {
+    const runner = new FakeRunner();
+    const origRun = runner.run;
+    runner.run = async (tool, args, o) => {
+      if (tool === 'maildir-raw-read' && args[0] === 'headers') {
+        return res('', { exitCode });
+      }
+      return origRun(tool, args, o);
+    };
+    const { svc } = make(runner);
+    const r = await svc.search({ query: 'PO208780', users: ['lisa'] });
+    expect(r.complete).toBe(false);
+    expect(r.partial_reasons.join(' ')).toMatch(
+      new RegExp(
+        `Reading message headers: the remote command ended abnormally \\(exit ${String(exitCode)}\\)`,
+      ),
+    );
+  });
+
+  it('records a headers permission error as a partial reason', async () => {
+    const runner = new FakeRunner();
+    const origRun = runner.run;
+    runner.run = async (tool, args, o) => {
+      if (tool === 'maildir-raw-read' && args[0] === 'headers') {
+        return res(nulLines(HEADERS, [LISA_HIT]), {
+          stderr: `maildir-raw-read: ${LISA_HIT}: Permission denied\n`,
+        });
+      }
+      return origRun(tool, args, o);
+    };
+    const { svc } = make(runner);
+    const r = await svc.search({ query: 'PO208780', users: ['lisa'] });
+    expect(r.complete).toBe(false);
+    expect(r.partial_reasons.join(' ')).toMatch(
+      /Reading message headers: server reported errors: maildir-raw-read: .*Permission denied/,
+    );
+  });
+
   it('login banners on stderr are warnings, not partial results', async () => {
     const runner = new FakeRunner();
     const orig = runner.primary;
@@ -459,7 +529,7 @@ describe('MaildirService.search', () => {
     const runner = new FakeRunner();
     const origRun = runner.run;
     runner.run = async (tool, args, o) => {
-      if (tool === 'grep' && args.includes('400')) {
+      if (tool === 'maildir-raw-read' && args[0] === 'attachments') {
         return res('', {
           exitCode: 2,
           stderr: `/usr/bin/grep: ${LISA_HIT}: No such file or directory\n`,
@@ -501,8 +571,13 @@ describe('MaildirService.getEmail / saveAttachment', () => {
       ],
     });
     expect(String(r.text)).toContain('drawing attached');
-    const head = runner.calls.find((c) => c.tool === 'head');
-    expect(head?.args).toEqual(['-c', String(config.maxMessageBytes + 1), '--', JUSTIN_HIT]);
+    const read = runner.calls.find((c) => c.args[0] === 'read');
+    expect(read?.args).toEqual([
+      'read',
+      'justin@wgsusa.com',
+      String(config.maxMessageBytes + 1),
+      ID,
+    ]);
   });
 
   it('follows a flag rename via the stable base name', async () => {
@@ -639,7 +714,7 @@ describe('indexed direct date sweep', () => {
     expect(first.results[0].id).toBe(JUSTIN_HIT.slice(ROOT.length + 1));
     expect(second.results[0].id).toBe(JUSTIN_FOLDED.slice(ROOT.length + 1));
     expect(run.mock.calls.filter(([tool]) => tool === 'maildir-index-sweep')).toHaveLength(1);
-    expect(run.mock.calls.some(([, args]) => args.includes('-exec'))).toBe(false);
+    expect(run.mock.calls.some(([, args]) => args[0] === 'search')).toBe(false);
   });
 
   it.each([
@@ -653,7 +728,7 @@ describe('indexed direct date sweep', () => {
     const result = await svc.search(broad);
     expect(result.criteria.indexed_mailboxes).toBe(0);
     expect(result.total_hits).toBeGreaterThan(0);
-    expect(run.mock.calls.some(([, args]) => args.includes('-exec'))).toBe(true);
+    expect(run.mock.calls.some(([, args]) => args[0] === 'search')).toBe(true);
   });
 
   it.each([
@@ -677,16 +752,16 @@ describe('indexed direct date sweep', () => {
       tokens,
       'justin@wgsusa.com',
     ]);
+    const justinRel = JUSTIN_HIT.slice(ROOT.length + 1);
     const confirming = run.mock.calls.filter(
       ([tool, args]) =>
-        tool === 'grep' &&
-        args.includes(JUSTIN_HIT) &&
-        !args.includes('-B') &&
-        !(args.includes('-m') && args.includes('400')),
+        tool === 'maildir-raw-read' && args[0] === 'grep-files' && args.includes(justinRel),
     );
     expect(confirming.length).toBeGreaterThan(0);
-    expect(confirming.every(([, args]) => !args.includes('-exec'))).toBe(true);
-    expect(run.mock.calls.some(([, args]) => args.includes('-exec'))).toBe(false);
+    expect(
+      confirming.every(([, args]) => args[1] === '--mailbox' && args[2] === 'justin@wgsusa.com'),
+    ).toBe(true);
+    expect(run.mock.calls.some(([, args]) => args[0] === 'search')).toBe(false);
     expect(result.results.map((row) => row.id)).toEqual([JUSTIN_HIT.slice(ROOT.length + 1)]);
     expect(result.criteria).toMatchObject({
       indexed_mailboxes: 1,
@@ -703,7 +778,7 @@ describe('indexed direct date sweep', () => {
     const { svc, run } = setup(res('', { exitCode: 75 }));
     const result = await svc.search({ ...broad, regex: false, query: 'invoice' });
     expect(run.mock.calls.some(([tool]) => tool === 'maildir-index-sweep')).toBe(true);
-    expect(run.mock.calls.some(([, args]) => args.includes('-exec'))).toBe(true);
+    expect(run.mock.calls.some(([, args]) => args[0] === 'search')).toBe(true);
     expect(result.total_hits).toBeGreaterThan(0);
     expect(result.criteria).toMatchObject({
       indexed_mailboxes: 0,
@@ -728,7 +803,7 @@ describe('indexed direct date sweep', () => {
       // eslint-disable-next-line no-await-in-loop
       await svc.search({ ...broad, ...extra });
       expect(run.mock.calls.some(([tool]) => tool === 'maildir-index-sweep')).toBe(false);
-      expect(run.mock.calls.some(([, args]) => args.includes('-exec'))).toBe(true);
+      expect(run.mock.calls.some(([, args]) => args[0] === 'search')).toBe(true);
     }
   });
 
@@ -774,10 +849,9 @@ describe('indexed direct date sweep', () => {
         return res([JUSTIN_HIT, 'maildir-index-v1-complete', ''].join('\0'));
       }
       if (
-        tool === 'grep' &&
-        args.includes('-o') &&
-        args.includes(JUSTIN_HIT) &&
-        !args.includes('-B')
+        tool === 'maildir-raw-read' &&
+        args[0] === 'grep-files' &&
+        args.includes(JUSTIN_HIT.slice(ROOT.length + 1))
       ) {
         return res('', { exitCode: 2, stderr: 'grep: file: No such file or directory\n' });
       }

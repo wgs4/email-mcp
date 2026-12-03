@@ -1,6 +1,6 @@
 # Direct indexed Maildir implementation
 
-`[maildir].indexed_sweep` stays `false` until a pilot comparison passes. The helper is `/usr/local/libexec/maildir-index-sweep` (source `scripts/maildir-index-sweep`). It is fixed to the `/var/vmail/<domain>/<user>/Maildir` layout. Other roots keep the raw reader. The client still applies domain, account and folder rules before it calls the helper.
+`[maildir].indexed_sweep` stays `false` until a pilot comparison passes. The index helper is `/usr/local/libexec/maildir-index-sweep` (source `scripts/maildir-index-sweep`). The raw reader is `/usr/local/libexec/maildir-raw-read` (source `scripts/maildir-raw-read`). Both are fixed to the `/var/vmail/<domain>/<user>/Maildir` layout. A different `maildir.root` is refused (`MaildirInputError`) before any remote call. There is no `find` / `grep` / `head` path in this client. The client still applies domain, account and folder rules before it calls a helper.
 
 ## Query and index selection
 
@@ -22,9 +22,9 @@ doveadm -o plugin/fts_enforced=yes search -u <user> mailbox-guid <guid> [since <
 
 `mode=full_text` sends `text "<token>"` for each token. That is `fts-xapian`'s `wldcrd` query: every indexed header plus the body. `mode=headers` sends `header <field> "<token>"`. One field is a single clause. Several fields become `( header f1 "<token>" OR header f2 "<token>" ... )`. The fields Xapian is allowed to answer are `from`, `to`, `cc`, `bcc`, `subject` and `list-id`.
 
-`fts_xapian` on this host is `partial=3 full=20`. The service therefore keeps lowercase ASCII runs of 3 to 20 characters (`[a-z0-9]{3,20}`). A run longer than 20 is sliced into the first 20 and the last 20 characters. At most eight tokens are sent, longest first. Punctuation is not part of the token, so `"$590,550.00"` and `"PO-208780"` still produce `590`/`550` and `208780`. `Xapian::TermGenerator`, `XNGram` and `XQuerySet` disagree on punctuation; searching the alphanumeric pieces avoids a false negative. Grep on only the returned files removes every false positive, including a token that happened to match a different header or a different amount.
+`fts_xapian` on this host is `partial=3 full=20`. The service therefore keeps lowercase ASCII runs of 3 to 20 characters (`[a-z0-9]{3,20}`). A run longer than 20 is sliced into the first 20 and the last 20 characters. At most eight tokens are sent, longest first. Punctuation is not part of the token, so `"$590,550.00"` and `"PO-208780"` still produce `590`/`550` and `208780`. `Xapian::TermGenerator`, `XNGram` and `XQuerySet` disagree on punctuation; searching the alphanumeric pieces avoids a false negative. Confirmation runs inside `maildir-raw-read grep-files` on only the returned files and removes every false positive, including a token that happened to match a different header or a different amount.
 
-These queries skip the helper and use the raw scan directly:
+These queries skip the index helper and use `maildir-raw-read search` directly:
 
 * a term that is not printable ASCII (for example `外形图`)
 * a term whose longest ASCII run is shorter than 3 characters (`ab`)
@@ -32,7 +32,7 @@ These queries skip the helper and use the raw scan directly:
 * an attachment-name-only primary scan
 * a header field Xapian does not index: `reply-to`, `sender`, `message-id`, `in-reply-to`, `references`, `delivered-to`, `x-original-to`
 
-Each probe gets at most one third of the remaining search deadline, capped at 28 seconds. The helper's own alarm is 25 seconds. Any error, timeout, partial protocol or out-of-scope path retries the original raw search for that mailbox only.
+Each probe gets at most one third of the remaining search deadline, capped at 28 seconds. The helper's own alarm is 25 seconds. Any error, timeout, partial protocol or out-of-scope path retries `maildir-raw-read search` for that mailbox only.
 
 ## Cheap, sound coverage proof
 
@@ -68,26 +68,27 @@ sudo chown mailreader:mailreader /home/mailreader/.ssh/authorized_keys
 sudo chmod 0600 /home/mailreader/.ssh/authorized_keys
 ```
 
-3. Install the helper, root-owned, mode `0755`:
+3. Install both helpers, root-owned, mode `0755`. Copy `scripts/maildir-index-sweep` and `scripts/maildir-raw-read` to `/tmp` on the mail server first:
 
 ```bash
 sudo install -d -m 0755 -o root -g root /usr/local/libexec
 sudo install -m 0755 -o root -g root /tmp/maildir-index-sweep /usr/local/libexec/maildir-index-sweep
+sudo install -m 0755 -o root -g root /tmp/maildir-raw-read /usr/local/libexec/maildir-raw-read
 ```
 
-4. Let `mailreader` run only the helper and the three read-only fallback binaries, as `vmail`, with no password:
+4. Let `mailreader` run only those two helpers, as `vmail`, with no password. Plain `find` is not on this line: `find` as `vmail` accepts `-delete` and `-exec`. `maildir-raw-read` is the read-only replacement.
 
 ```bash
 sudo tee /etc/sudoers.d/mailreader-maildir >/dev/null <<'EOF'
 Defaults:mailreader env_keep += "LC_ALL"
-mailreader ALL=(vmail) NOPASSWD: /usr/local/libexec/maildir-index-sweep, /usr/bin/find, /usr/bin/grep, /usr/bin/head
+mailreader ALL=(vmail) NOPASSWD: /usr/local/libexec/maildir-index-sweep, /usr/local/libexec/maildir-raw-read
 EOF
 sudo chmod 0440 /etc/sudoers.d/mailreader-maildir
 sudo visudo -cf /etc/sudoers.d/mailreader-maildir
 sudo visudo -c
 ```
 
-To try the helper as `itdept` before the switch, add `/usr/local/libexec/maildir-index-sweep` to the command list in `/etc/sudoers.d/claude-mail-read` and run `sudo visudo -cf /etc/sudoers.d/claude-mail-read`. After every client uses `mailreader`, an admin removes that file:
+To try this client as `itdept` before the switch, add both `/usr/local/libexec/maildir-index-sweep` and `/usr/local/libexec/maildir-raw-read` to the command list in `/etc/sudoers.d/claude-mail-read` and run `sudo visudo -cf /etc/sudoers.d/claude-mail-read`. Existing clients that still call `find`, `grep` and `head` keep working on the historical `itdept` rule until that file is removed. After every client uses `mailreader`, an admin removes that file:
 
 ```bash
 sudo rm /etc/sudoers.d/claude-mail-read
@@ -102,7 +103,7 @@ ssh_host = "mailreader@mailserver"
 indexed_sweep = true
 ```
 
-Or set `User mailreader` on the `mailserver` host in `~/.ssh/config` and leave `ssh_host = "mailserver"`. Do not enable `indexed_sweep` on a host whose sudo rule does not list the helper.
+Or set `User mailreader` on the `mailserver` host in `~/.ssh/config` and leave `ssh_host = "mailserver"`. Do not enable `indexed_sweep` on a host whose sudo rule does not list both helpers.
 
 The helper chooses the doveadm verb, the GUID and the flags itself. Granting the client a generic `doveadm` binary would also expose administrative verbs. No Dovecot config change is required: `fts = xapian` and `fts_autoindex = yes` are already set. The search probe passes `plugin/fts_enforced=yes` so doveadm cannot silently scan files when the index should have answered.
 
@@ -137,4 +138,4 @@ indexed_sweep = false
 ssh_host = "mailserver"
 ```
 
-The next uncached query uses the previous grep path. Leave the helper and the `mailreader` sudoers file installed until you intend to remove them. The feature writes no message store.
+The next uncached query uses `maildir-raw-read search`. Leave both helpers and the `mailreader` sudoers file installed until you intend to remove them. The feature writes no message store.
