@@ -229,6 +229,7 @@ const MASTER_USERNAME_RE = /^[A-Za-z0-9._@+][A-Za-z0-9._@+-]{0,127}$/;
 const MASTER_SEPARATOR_RE = /^[^A-Za-z0-9@]$/;
 
 export const MaildirConfigSchema = z.object({
+  indexed_sweep: z.boolean().default(false),
   enabled: z.boolean().default(false),
   ssh_host: z
     .string()
