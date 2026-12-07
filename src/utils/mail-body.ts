@@ -10,69 +10,54 @@
  * The generated fallback is mail-specific. `stripHtml` (used when *reading*
  * mail) drops `<img alt>` and `<a href>`, and an empty string makes
  * MailComposer omit the text part entirely, so the message goes out HTML-only.
+ * Conversion goes through html-to-text, which parses tags instead of matching
+ * them with regular expressions.
  */
 
-import { stripHtml } from './body-format.js';
+import type { FormatCallback } from 'html-to-text';
+import { compile } from 'html-to-text';
 
 /** Used when the HTML has no extractable words, alt text, or link URLs. */
 const HTML_ONLY_NOTICE =
   'This message is in HTML format. Please view it in an HTML-capable email client.';
 
-/** Same entity set as `stripHtml`, so a href/alt comparison matches the visible text. */
-function decodeBasicEntities(value: string): string {
-  return value
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-function attributeValue(attrs: string, name: string): string | undefined {
-  const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i').exec(
-    attrs,
-  );
-  if (!match) return undefined;
-  return match[1] ?? match[2] ?? match[3];
-}
+/**
+ * html-to-text walks the DOM recursively. A few thousand nested tags overflow
+ * the stack (`"<a>".repeat(64_000)` does, at about depth 4096). 1024 stays
+ * under that limit and is deeper than a real message.
+ */
+const MAX_HTML_DEPTH = 1024;
 
 /** `<img alt="Invoice">` becomes the alt text. A missing alt contributes nothing. */
-function rewriteImages(html: string): string {
-  return html.replace(/<img\b([^>]*)>/gi, (_tag, attrs: string) => {
-    const alt = attributeValue(attrs, 'alt');
-    return alt?.trim() ? alt : '';
-  });
-}
+const formatImageAlt: FormatCallback = (elem, _walk, builder) => {
+  const alt = elem.attribs?.alt;
+  if (typeof alt !== 'string' || alt.trim() === '') return;
+  builder.addInline(alt, { noWordTransform: true });
+};
+
+const convertHtml = compile({
+  wordwrap: 78,
+  limits: { maxDepth: MAX_HTML_DEPTH },
+  selectors: [
+    { selector: 'a', options: { hideLinkHrefIfSameAsText: true } },
+    { selector: 'img', format: 'imageAlt' },
+    { selector: 'script', format: 'skip' },
+    { selector: 'style', format: 'skip' },
+    { selector: 'head', format: 'skip' },
+  ],
+  formatters: {
+    imageAlt: formatImageAlt,
+  },
+});
 
 /**
- * `<a href="url">text</a>` becomes `text (url)` when the destination is not
- * already the visible text. The inner markup is left for `stripHtml`.
- */
-function rewriteAnchors(html: string): string {
-  return html.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_tag, attrs: string, inner: string) => {
-    const href = attributeValue(attrs, 'href');
-    if (href === undefined) return inner;
-
-    const visible = stripHtml(inner);
-    const hrefDecoded = decodeBasicEntities(href).trim();
-    if (!visible) return href;
-    if (visible === href.trim() || visible === hrefDecoded) return inner;
-    return `${inner} (${href})`;
-  });
-}
-
-/**
- * Plain text for an HTML body. Link URLs and image alt text survive; the
- * remaining markup is stripped the same way `stripHtml` strips it. Never
- * returns empty or whitespace — MailComposer drops an empty text part.
+ * Plain text for an HTML body. Link URLs are `text [url]` (the URL is omitted
+ * when it is already the visible text), images contribute their alt text, and
+ * script, style, and head are dropped. Never returns empty or whitespace.
  */
 function htmlToPlainText(html: string): string {
-  const withoutEmbedded = html
-    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '');
-  const text = stripHtml(rewriteAnchors(rewriteImages(withoutEmbedded)));
-  return text.trim() ? text : HTML_ONLY_NOTICE;
+  const text = convertHtml(html).trim();
+  return text || HTML_ONLY_NOTICE;
 }
 
 // eslint-disable-next-line import-x/prefer-default-export -- named export keeps call sites self-documenting (`buildBodyParts(body, html, textBody)`)

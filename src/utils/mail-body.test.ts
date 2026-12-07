@@ -84,7 +84,7 @@ describe('buildBodyParts', () => {
       const linked = '<p>See <a href="https://example.com/invoice">the invoice</a>.</p>';
       const linkedParts = buildBodyParts(linked, true);
 
-      expect(linkedParts.text).toContain('the invoice (https://example.com/invoice)');
+      expect(linkedParts.text).toContain('the invoice [https://example.com/invoice]');
       expect(linkedParts.text).not.toMatch(/<[^>]+>/);
     });
 
@@ -101,6 +101,47 @@ describe('buildBodyParts', () => {
       expect(buildBodyParts('<p>   </p>', true).text).toBe(
         'This message is in HTML format. Please view it in an HTML-capable email client.',
       );
+    });
+
+    it('converts a long run of unclosed anchors in well under a second', () => {
+      const html = '<a>'.repeat(64_000);
+      const started = performance.now();
+      const parts = buildBodyParts(html, true);
+      const elapsed = performance.now() - started;
+
+      expect(elapsed).toBeLessThan(1000);
+      expect(parts.html).toBe(html);
+      const text = parts.text ?? '';
+      expect(text.length).toBeGreaterThan(0);
+      expect(text.length).toBeLessThan(200);
+    });
+
+    it('uses the real href when data-href or a quoted lookalike comes first', () => {
+      const cases = [
+        '<a data-href="https://preview.example/" href="https://example.com/pay">Pay invoice</a>',
+        '<a title="href=&quot;https://evil.example/&quot;" href="https://example.com/pay">Pay invoice</a>',
+      ];
+
+      for (const body of cases) {
+        const text = buildBodyParts(body, true).text ?? '';
+        expect(text).toContain('Pay invoice [https://example.com/pay]');
+        expect(text).not.toContain('preview.example');
+        expect(text).not.toContain('evil.example');
+      }
+    });
+
+    it('decodes numeric and named entities in an href before emitting the URL', () => {
+      const numeric = '<a href="https://example.com/pay?invoice=42&#38;token=abc">Pay invoice</a>';
+      const named = '<a href="https://example.com/pay?invoice=42&amp;token=abc">Pay invoice</a>';
+      const decoded = 'https://example.com/pay?invoice=42&token=abc';
+
+      for (const body of [numeric, named]) {
+        const text = buildBodyParts(body, true).text ?? '';
+        expect(text).toContain(`Pay invoice [${decoded}]`);
+        expect(text).not.toContain('&#38;');
+        expect(text).not.toContain('#38;');
+        expect(text).not.toContain('&amp;');
+      }
     });
   });
 });

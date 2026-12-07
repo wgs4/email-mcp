@@ -1206,7 +1206,7 @@ describe('ImapService', () => {
       expect(passed.textBody).toBeUndefined();
       const raw = appendedRaw();
       expect(raw).not.toContain(explicitText);
-      expect(raw).toContain('pay here (https://example.com/pay)');
+      expect(raw).toContain('pay here [https://example.com/pay]');
     });
   });
 

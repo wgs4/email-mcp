@@ -152,7 +152,7 @@ describe('buildBodyParts MIME shape', () => {
     });
 
     assertAlternativeOrdering(raw);
-    expect(plainPartBody(raw)).toContain('the invoice (https://example.com/invoice)');
+    expect(plainPartBody(raw)).toContain('the invoice [https://example.com/invoice]');
   });
 
   it('keeps a plain message as text/plain, not multipart/alternative', async () => {
