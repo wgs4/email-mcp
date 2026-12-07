@@ -8,6 +8,7 @@ import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { IConnectionManager } from '../connections/types.js';
 import type RateLimiter from '../safety/rate-limiter.js';
 import type { AccountConfig, SendResult } from '../types/index.js';
+import { buildBodyParts } from '../utils/mail-body.js';
 import { refoldParamHeaders } from '../utils/mime-headers.js';
 import type { ResolvedAttachment } from './attachment-resolver.js';
 import type ImapService from './imap.service.js';
@@ -131,6 +132,8 @@ export default class SmtpService {
       cc?: string[];
       bcc?: string[];
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       attachments?: ResolvedAttachment[];
       /** Already-normalized Message-ID (`<local@domain>`). Omitted when unthreaded. */
       inReplyTo?: string;
@@ -138,6 +141,9 @@ export default class SmtpService {
       references?: string[];
     },
   ): Promise<SendResult> {
+    // Reject text_body without html before rate-limit, SMTP, or Sent append.
+    const bodyParts = buildBodyParts(options.body, !!options.html, options.textBody);
+
     this.checkRateLimit(accountName);
 
     const account = this.connections.getAccount(accountName);
@@ -162,7 +168,7 @@ export default class SmtpService {
       // what SMTP transmits and what is appended to Sent.
       ...(options.inReplyTo ? { inReplyTo: options.inReplyTo } : {}),
       ...(options.references?.length ? { references: options.references.join(' ') } : {}),
-      ...(options.html ? { html: options.body } : { text: options.body }),
+      ...bodyParts,
       ...(options.attachments?.length ? { attachments: options.attachments } : {}),
     };
 
@@ -216,9 +222,15 @@ export default class SmtpService {
       body: string;
       replyAll?: boolean;
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       includeAttachments?: boolean;
     },
   ): Promise<SendResult> {
+    // Reject text_body without html before the original is fetched, attachments
+    // are downloaded, or SMTP is called.
+    const bodyParts = buildBodyParts(options.body, !!options.html, options.textBody);
+
     this.checkRateLimit(accountName);
 
     const account = this.connections.getAccount(accountName);
@@ -293,7 +305,7 @@ export default class SmtpService {
       subject,
       inReplyTo: original.messageId,
       references: references.join(' '),
-      ...(options.html ? { html: options.body } : { text: options.body }),
+      ...bodyParts,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
 

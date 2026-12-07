@@ -10,6 +10,7 @@ import { validateInputLength } from '../safety/validation.js';
 import type ImapService from '../services/imap.service.js';
 import type SmtpService from '../services/smtp.service.js';
 import { buildThreadHeaders, threadHeadersFromOriginal } from '../services/threading.js';
+import { buildBodyParts } from '../utils/mail-body.js';
 import { adaptAttachmentInput, attachmentInputSchema } from './attachment-input.js';
 
 export default function registerSendTools(
@@ -33,7 +34,18 @@ export default function registerSendTools(
       body: z.string().describe('Email body content'),
       cc: z.array(z.string().email()).optional().describe('CC recipients'),
       bcc: z.array(z.string().email()).optional().describe('BCC recipients'),
-      html: z.boolean().default(false).describe('Send as HTML (default: plain text)'),
+      html: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Send as HTML (default: plain text). An HTML send always includes a plain-text alternative.',
+        ),
+      text_body: z
+        .string()
+        .optional()
+        .describe(
+          'Plain-text alternative sent alongside an HTML body (html=true), so the message is multipart/alternative. Omit it and a plain-text version is generated from the HTML automatically. Not valid when html=false.',
+        ),
       attachments: z
         .array(attachmentInputSchema)
         .optional()
@@ -81,6 +93,9 @@ export default function registerSendTools(
         validateInputLength(params.subject, 998, 'Subject');
         validateInputLength(params.body, 5_000_000, 'Body');
 
+        // text_body without html throws here, before threading, attachments, or SMTP.
+        buildBodyParts(params.body, !!params.html, params.text_body);
+
         // Threading is resolved and validated BEFORE attachments and SMTP.
         // A bad Message-ID, a blank replyToEmailId, a missing original id, or
         // mixing replyToEmailId with explicit headers throws here, so nothing
@@ -122,6 +137,7 @@ export default function registerSendTools(
           cc: params.cc,
           bcc: params.bcc,
           html: params.html,
+          textBody: params.text_body,
           attachments: resolvedAttachments,
           inReplyTo: thread.inReplyTo,
           references: thread.references,
@@ -184,7 +200,16 @@ export default function registerSendTools(
       mailbox: z.string().default('INBOX').describe('Mailbox where the original email is'),
       body: z.string().describe('Reply body content'),
       replyAll: z.boolean().default(false).describe('Reply to all recipients'),
-      html: z.boolean().default(false).describe('Send as HTML'),
+      html: z
+        .boolean()
+        .default(false)
+        .describe('Send as HTML. An HTML send always includes a plain-text alternative.'),
+      text_body: z
+        .string()
+        .optional()
+        .describe(
+          'Plain-text alternative sent alongside an HTML body (html=true), so the message is multipart/alternative. Omit it and a plain-text version is generated from the HTML automatically. Not valid when html=false.',
+        ),
       includeAttachments: z
         .boolean()
         .default(false)
@@ -193,7 +218,18 @@ export default function registerSendTools(
     { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     async (params) => {
       try {
-        const result = await smtpService.replyToEmail(params.account, params);
+        // text_body without html throws here, before the original is loaded or SMTP is called.
+        buildBodyParts(params.body, !!params.html, params.text_body);
+
+        const result = await smtpService.replyToEmail(params.account, {
+          emailId: params.emailId,
+          mailbox: params.mailbox,
+          body: params.body,
+          replyAll: params.replyAll,
+          html: params.html,
+          textBody: params.text_body,
+          includeAttachments: params.includeAttachments,
+        });
         await audit.log(
           'reply_email',
           params.account,

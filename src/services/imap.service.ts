@@ -28,6 +28,7 @@ import type {
   SenderStat,
 } from '../types/index.js';
 import { nonEmpty, RAW_CAP } from '../utils/body-format.js';
+import { buildBodyParts } from '../utils/mail-body.js';
 import { refoldParamHeaders } from '../utils/mime-headers.js';
 import type { AttachmentInput, ResolvedAttachment } from './attachment-resolver.js';
 import { resolveAttachments } from './attachment-resolver.js';
@@ -2357,10 +2358,15 @@ export default class ImapService {
       cc?: string[];
       bcc?: string[];
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       inReplyTo?: string;
       attachments?: ResolvedAttachment[];
     },
   ): Promise<{ id: number; mailbox: string }> {
+    // Reject text_body without html before any IMAP append.
+    const bodyParts = buildBodyParts(options.body, !!options.html, options.textBody);
+
     const client = await this.connections.getImapClient(accountName);
     const account = this.connections.getAccount(accountName);
 
@@ -2380,7 +2386,7 @@ export default class ImapService {
       subject: options.subject,
       inReplyTo: options.inReplyTo,
       date: new Date(),
-      ...(options.html ? { html: options.body } : { text: options.body }),
+      ...bodyParts,
       ...(hasDraftAttachments ? { attachments: options.attachments } : {}),
     };
 
@@ -2458,10 +2464,15 @@ export default class ImapService {
       cc?: string[];
       bcc?: string[];
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       inReplyTo?: string;
       attachments?: AttachmentInput[];
     },
   ): Promise<{ id: number; mailbox: string }> {
+    // Reject text_body without html before attachment bytes are read.
+    buildBodyParts(options.body, !!options.html, options.textBody);
+
     let resolved: ResolvedAttachment[] = [];
 
     if (options.attachments && options.attachments.length > 0) {
@@ -2480,6 +2491,7 @@ export default class ImapService {
       cc: options.cc,
       bcc: options.bcc,
       html: options.html,
+      textBody: options.textBody,
       inReplyTo: options.inReplyTo,
       attachments: resolved,
     });
