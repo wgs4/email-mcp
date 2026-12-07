@@ -73,5 +73,34 @@ describe('buildBodyParts', () => {
         /^text_body is only valid with html=true$/,
       );
     });
+
+    it('keeps an image alt and a link URL in the generated text part', () => {
+      const imageOnly = '<img src="cid:invoice" alt="Invoice">';
+      const imageParts = buildBodyParts(imageOnly, true);
+
+      expect(imageParts.text).toBe('Invoice');
+      expect(imageParts.text?.trim()).not.toBe('');
+
+      const linked = '<p>See <a href="https://example.com/invoice">the invoice</a>.</p>';
+      const linkedParts = buildBodyParts(linked, true);
+
+      expect(linkedParts.text).toContain('the invoice (https://example.com/invoice)');
+      expect(linkedParts.text).not.toMatch(/<[^>]+>/);
+    });
+
+    it('does not repeat a link whose visible text is already the URL', () => {
+      const body = '<a href="https://example.com/invoice">https://example.com/invoice</a>';
+
+      expect(buildBodyParts(body, true).text).toBe('https://example.com/invoice');
+    });
+
+    it('uses a readable notice when the HTML has no extractable text', () => {
+      expect(buildBodyParts('<img src="cid:invoice">', true).text).toBe(
+        'This message is in HTML format. Please view it in an HTML-capable email client.',
+      );
+      expect(buildBodyParts('<p>   </p>', true).text).toBe(
+        'This message is in HTML format. Please view it in an HTML-capable email client.',
+      );
+    });
   });
 });

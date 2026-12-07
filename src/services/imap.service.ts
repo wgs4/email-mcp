@@ -2668,6 +2668,14 @@ export default class ImapService {
       }
     }
 
+    // A non-body edit must keep an explicit plain-text alternative. Regenerating
+    // from the HTML would replace text the sender wrote (a subject-only save
+    // used to do exactly that). A new body makes the old text stale, so leave
+    // textBody unset and let saveDraft build a fresh fallback. textBody is only
+    // valid alongside HTML, and a blank bodyText is not an alternative to keep.
+    const keptText = existing.bodyText?.trim() ? existing.bodyText : undefined;
+    const textBody = options.body === undefined && html && keptText ? keptText : undefined;
+
     // APPEND the new draft. On failure, the old draft stays intact.
     const newId = await this.saveDraft(accountName, {
       to,
@@ -2676,6 +2684,7 @@ export default class ImapService {
       cc,
       bcc,
       html,
+      textBody,
       inReplyTo,
       attachments: allAttachments,
     });

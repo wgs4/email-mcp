@@ -1,5 +1,6 @@
 /* eslint-disable n/no-sync -- tests use sync fs helpers for setup/teardown */
 import type { IConnectionManager } from '../connections/types.js';
+import type { Email } from '../types/index.js';
 import { applyBodyFormat } from '../utils/body-format.js';
 import ImapService from './imap.service.js';
 import { SearchFailedError } from './search-status.js';
@@ -1133,6 +1134,79 @@ describe('ImapService', () => {
 
       expect(raw).toContain('filename="Farmpedals Statement 08-07-2026.pdf"');
       expect(raw).not.toMatch(/filename="[^"]*\r\n/);
+    });
+  });
+
+  // A subject-only rebuild used to drop an explicit text/plain alternative:
+  // the HTML was copied across and saveDraft generated a new fallback.
+  describe('updateDraft plain-text alternative', () => {
+    const explicitText = 'EXPLICIT PLAIN ALTERNATIVE - do not regenerate';
+    const htmlBody = '<p>Hello <img alt="Logo" src="cid:logo"></p>';
+
+    function existingDraft(): Email {
+      return {
+        id: '7',
+        subject: 'Old subject',
+        from: { address: 'test@example.com' },
+        to: [{ address: 'geof@example.com' }],
+        date: '2026-01-01T00:00:00.000Z',
+        seen: true,
+        flagged: false,
+        answered: false,
+        hasAttachments: false,
+        labels: [],
+        attachments: [],
+        messageId: '<draft@example.com>',
+        headers: {},
+        bodyHtml: htmlBody,
+        bodyText: explicitText,
+      };
+    }
+
+    beforeEach(() => {
+      client.list.mockResolvedValue([{ name: 'Drafts', path: 'Drafts', specialUse: '\\Drafts' }]);
+      vi.spyOn(service, 'fetchDraft').mockResolvedValue({
+        email: existingDraft(),
+        mailbox: 'Drafts',
+      });
+    });
+
+    function appendedRaw(): string {
+      const [, raw] = client.append.mock.calls[0] as [string, Buffer];
+      return raw.toString('utf8');
+    }
+
+    it('keeps the existing text alternative when the body is not changed', async () => {
+      const saveDraft = vi.spyOn(service, 'saveDraft');
+
+      await service.updateDraft('test', 7, { subject: 'New subject' });
+
+      expect(saveDraft).toHaveBeenCalledWith(
+        'test',
+        expect.objectContaining({
+          html: true,
+          body: htmlBody,
+          textBody: explicitText,
+          subject: 'New subject',
+        }),
+      );
+      const raw = appendedRaw();
+      expect(raw).toContain('Subject: New subject');
+      expect(raw).toContain(explicitText);
+    });
+
+    it('regenerates the text alternative when the body changes', async () => {
+      const saveDraft = vi.spyOn(service, 'saveDraft');
+      const newBody = '<p>Updated <a href="https://example.com/pay">pay here</a></p>';
+
+      await service.updateDraft('test', 7, { body: newBody });
+
+      const passed = saveDraft.mock.calls[0][1];
+      expect(passed.body).toBe(newBody);
+      expect(passed.textBody).toBeUndefined();
+      const raw = appendedRaw();
+      expect(raw).not.toContain(explicitText);
+      expect(raw).toContain('pay here (https://example.com/pay)');
     });
   });
 
