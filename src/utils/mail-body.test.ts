@@ -94,6 +94,14 @@ describe('buildBodyParts', () => {
       expect(buildBodyParts(body, true).text).toBe('https://example.com/invoice');
     });
 
+    it('keeps the original case of a heading and of a URL inside one', () => {
+      const url = 'https://example.com/pay/AbC?token=xYz';
+      const linked = `<h2><a href="${url}">${url}</a></h2>`;
+
+      expect(buildBodyParts(linked, true).text).toBe(url);
+      expect(buildBodyParts('<h1>Title</h1>', true).text).toBe('Title');
+    });
+
     it('tracks alt text inside a link so the href is not glued on twice', () => {
       const sameAsHref =
         '<a href="https://example.com/pay"><img alt="https://example.com/pay"></a>';

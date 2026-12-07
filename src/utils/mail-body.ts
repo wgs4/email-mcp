@@ -48,6 +48,14 @@ const convertHtml = compile({
     { selector: 'script', format: 'skip' },
     { selector: 'style', format: 'skip' },
     { selector: 'head', format: 'skip' },
+    // Default heading and table-header uppercasing rewrites case-sensitive URLs.
+    { selector: 'h1', options: { uppercase: false } },
+    { selector: 'h2', options: { uppercase: false } },
+    { selector: 'h3', options: { uppercase: false } },
+    { selector: 'h4', options: { uppercase: false } },
+    { selector: 'h5', options: { uppercase: false } },
+    { selector: 'h6', options: { uppercase: false } },
+    { selector: 'table', options: { uppercaseHeaderCells: false } },
   ],
   formatters: {
     imageAlt: formatImageAlt,
