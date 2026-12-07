@@ -28,11 +28,15 @@ const HTML_ONLY_NOTICE =
  */
 const MAX_HTML_DEPTH = 1024;
 
-/** `<img alt="Invoice">` becomes the alt text. A missing alt contributes nothing. */
+/**
+ * `<img alt="Invoice">` becomes the alt text. A missing alt contributes nothing.
+ * `noWordTransform` would hide this text from a parent anchor, which then
+ * glues the href on again (`Pay invoicehttps://example.com/pay`).
+ */
 const formatImageAlt: FormatCallback = (elem, _walk, builder) => {
   const alt = elem.attribs?.alt;
   if (typeof alt !== 'string' || alt.trim() === '') return;
-  builder.addInline(alt, { noWordTransform: true });
+  builder.addInline(alt);
 };
 
 const convertHtml = compile({

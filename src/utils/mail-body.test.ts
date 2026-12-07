@@ -94,6 +94,15 @@ describe('buildBodyParts', () => {
       expect(buildBodyParts(body, true).text).toBe('https://example.com/invoice');
     });
 
+    it('tracks alt text inside a link so the href is not glued on twice', () => {
+      const sameAsHref =
+        '<a href="https://example.com/pay"><img alt="https://example.com/pay"></a>';
+      expect(buildBodyParts(sameAsHref, true).text).toBe('https://example.com/pay');
+
+      const labeled = '<a href="https://example.com/pay"><img alt="Pay invoice"></a>';
+      expect(buildBodyParts(labeled, true).text).toBe('Pay invoice [https://example.com/pay]');
+    });
+
     it('uses a readable notice when the HTML has no extractable text', () => {
       expect(buildBodyParts('<img src="cid:invoice">', true).text).toBe(
         'This message is in HTML format. Please view it in an HTML-capable email client.',
