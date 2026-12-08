@@ -5,7 +5,7 @@
  */
 
 import type { ImapFlow } from 'imapflow';
-import { simpleParser } from 'mailparser';
+import { MailParser, simpleParser } from 'mailparser';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { IConnectionManager } from '../connections/types.js';
 import { sanitizeMailboxName } from '../safety/validation.js';
@@ -534,6 +534,103 @@ async function messageToEmail(msg: Record<string, unknown>): Promise<Email> {
     attachments: extractAttachmentMeta(msg.bodyStructure),
     headers,
   };
+}
+
+/**
+ * One node of the tree `MailParser` builds while it splits a message.
+ * `simpleParser` does not return this tree. `parsed.text` is also filled by
+ * converting a root HTML part, so it cannot answer "was there a text/plain
+ * part?".
+ */
+interface MimeTreeNode {
+  contentType?: string;
+  disposition?: string;
+  isAttachment?: boolean;
+  children?: MimeTreeNode[];
+}
+
+interface DrainableStream {
+  read: () => unknown;
+  on: (event: 'readable' | 'end' | 'error', listener: (err?: unknown) => void) => void;
+}
+
+function isInlineTextPlain(node: MimeTreeNode): boolean {
+  const contentType = (node.contentType ?? '').toLowerCase();
+  if (contentType !== 'text/plain') return false;
+  if (node.isAttachment === true) return false;
+  return (node.disposition ?? '').toLowerCase() !== 'attachment';
+}
+
+/**
+ * True when `node` is an inline text/plain body part of this message.
+ * A text/plain attachment is not an alternative, and a text/plain part
+ * inside a forwarded message/rfc822 is not this draft's alternative either
+ * (the outer HTML text simpleParser synthesized must not be kept because of it).
+ */
+function treeHasInlineTextPlain(node: MimeTreeNode | undefined, depth: number): boolean {
+  if (!node || typeof node !== 'object' || depth > MAX_MIME_DEPTH) return false;
+  if ((node.contentType ?? '').toLowerCase() === 'message/rfc822') return false;
+  if (isInlineTextPlain(node)) return true;
+  return (node.children ?? []).some((child) => treeHasInlineTextPlain(child, depth + 1));
+}
+
+/**
+ * Walk the MIME tree of `source`. Resolves false when the bytes are not a
+ * parseable message, so a draft edit regenerates the alternative instead of
+ * keeping text we could not prove came from a text/plain part.
+ */
+async function sourceHasTextPlainPart(source: Buffer): Promise<boolean> {
+  return new Promise((resolve) => {
+    const parser = new MailParser();
+    let settled = false;
+    const finish = (hasPart: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(hasPart);
+    };
+
+    let reading = false;
+    const readNext = (): void => {
+      reading = true;
+      let data = parser.read() as {
+        type?: string;
+        content?: DrainableStream;
+        release?: () => void;
+      } | null;
+      while (data !== null) {
+        if (data.type === 'attachment' && data.content) {
+          const { content, release } = data;
+          content.on('readable', () => {
+            let chunk = content.read();
+            while (chunk !== null) chunk = content.read();
+          });
+          content.on('end', () => {
+            release?.();
+            readNext();
+          });
+          content.on('error', () => {
+            finish(false);
+          });
+          return;
+        }
+        data = parser.read() as typeof data;
+      }
+      reading = false;
+    };
+
+    parser.on('readable', () => {
+      if (!reading) readNext();
+    });
+    parser.on('error', () => {
+      finish(false);
+    });
+    parser.on('end', () => {
+      const { tree } = parser as unknown as { tree?: MimeTreeNode | false };
+      const root = tree && typeof tree === 'object' ? tree : undefined;
+      finish(treeHasInlineTextPlain(root, 0));
+    });
+    parser.end(source);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2668,13 +2765,20 @@ export default class ImapService {
       }
     }
 
-    // A non-body edit must keep an explicit plain-text alternative. Regenerating
+    // A non-body edit must keep a real text/plain alternative. Regenerating
     // from the HTML would replace text the sender wrote (a subject-only save
-    // used to do exactly that). A new body makes the old text stale, so leave
-    // textBody unset and let saveDraft build a fresh fallback. textBody is only
-    // valid alongside HTML, and a blank bodyText is not an alternative to keep.
+    // used to do exactly that). simpleParser also fills bodyText by converting
+    // an HTML-only part, and that conversion uppercases headings, so a
+    // non-blank bodyText is not proof of a MIME part. Keep it only when the
+    // draft's own tree has an inline text/plain node. A new body makes the
+    // old text stale. textBody is only valid alongside HTML, and a blank
+    // bodyText is not an alternative to keep.
     const keptText = existing.bodyText?.trim() ? existing.bodyText : undefined;
-    const textBody = options.body === undefined && html && keptText ? keptText : undefined;
+    let textBody: string | undefined;
+    if (options.body === undefined && html && keptText) {
+      const source = await this.fetchDraftRaw(accountName, draftId, draftsPath);
+      if (await sourceHasTextPlainPart(source)) textBody = keptText;
+    }
 
     // APPEND the new draft. On failure, the old draft stays intact.
     const newId = await this.saveDraft(accountName, {

@@ -1139,9 +1139,12 @@ describe('ImapService', () => {
 
   // A subject-only rebuild used to drop an explicit text/plain alternative:
   // the HTML was copied across and saveDraft generated a new fallback.
+  // It then kept text simpleParser had synthesized from HTML-only mail,
+  // which uppercases headings and rewrites a URL in an <h2>.
   describe('updateDraft plain-text alternative', () => {
     const explicitText = 'EXPLICIT PLAIN ALTERNATIVE - do not regenerate';
     const htmlBody = '<p>Hello <img alt="Logo" src="cid:logo"></p>';
+    const payUrl = 'https://example.com/pay/AbC?token=xYz';
 
     function existingDraft(): Email {
       return {
@@ -1165,10 +1168,6 @@ describe('ImapService', () => {
 
     beforeEach(() => {
       client.list.mockResolvedValue([{ name: 'Drafts', path: 'Drafts', specialUse: '\\Drafts' }]);
-      vi.spyOn(service, 'fetchDraft').mockResolvedValue({
-        email: existingDraft(),
-        mailbox: 'Drafts',
-      });
     });
 
     function appendedRaw(): string {
@@ -1176,7 +1175,68 @@ describe('ImapService', () => {
       return raw.toString('utf8');
     }
 
-    it('keeps the existing text alternative when the body is not changed', async () => {
+    /** Body of the first non-attachment text/plain part. */
+    function textPlainBody(raw: string): string {
+      const chunks = raw.split(/\r?\n--/);
+      const part = chunks.find((chunk) => {
+        const headerEnd = chunk.search(/\r?\n\r?\n/);
+        if (headerEnd < 0) return false;
+        const headers = chunk.slice(0, headerEnd);
+        return (
+          /content-type:\s*text\/plain/i.test(headers) &&
+          !/content-disposition:\s*attachment/i.test(headers)
+        );
+      });
+      if (!part) return '';
+      const headerEnd = part.search(/\r?\n\r?\n/);
+      return part
+        .slice(headerEnd)
+        .replace(/^\r?\n\r?\n/, '')
+        .trim();
+    }
+
+    function draftMime(lines: string[]): Buffer {
+      return Buffer.from(lines.join('\r\n'), 'utf-8');
+    }
+
+    /** Real RFC822 through fetchDraft / fetchDraftRaw. Does not stub fetchDraft. */
+    function primeDraft(source: Buffer): void {
+      client.fetchOne.mockResolvedValue({
+        uid: 7,
+        envelope: {
+          subject: 'Old subject',
+          from: [{ address: 'test@example.com' }],
+          to: [{ address: 'geof@example.com' }],
+          messageId: '<draft@example.com>',
+          date: new Date('2026-01-01T00:00:00.000Z'),
+        },
+        flags: ['\\Seen'],
+        source,
+      });
+    }
+
+    it('keeps a real text/plain part when the body is not changed', async () => {
+      primeDraft(
+        draftMime([
+          'From: test@example.com',
+          'To: geof@example.com',
+          'Subject: Old subject',
+          'Message-ID: <draft@example.com>',
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/alternative; boundary="b1"',
+          '',
+          '--b1',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          explicitText,
+          '--b1',
+          'Content-Type: text/html; charset=utf-8',
+          '',
+          htmlBody,
+          '--b1--',
+          '',
+        ]),
+      );
       const saveDraft = vi.spyOn(service, 'saveDraft');
 
       await service.updateDraft('test', 7, { subject: 'New subject' });
@@ -1185,17 +1245,48 @@ describe('ImapService', () => {
         'test',
         expect.objectContaining({
           html: true,
-          body: htmlBody,
           textBody: explicitText,
           subject: 'New subject',
         }),
       );
       const raw = appendedRaw();
       expect(raw).toContain('Subject: New subject');
-      expect(raw).toContain(explicitText);
+      expect(textPlainBody(raw)).toContain(explicitText);
+    });
+
+    it('regenerates an HTML-only draft so a heading URL keeps its case', async () => {
+      primeDraft(
+        draftMime([
+          'From: test@example.com',
+          'To: geof@example.com',
+          'Subject: Old subject',
+          'Message-ID: <draft@example.com>',
+          'MIME-Version: 1.0',
+          'Content-Type: text/html; charset=utf-8',
+          '',
+          `<h2>${payUrl}</h2>`,
+          '',
+        ]),
+      );
+      const saveDraft = vi.spyOn(service, 'saveDraft');
+
+      await service.updateDraft('test', 7, { subject: 'New subject' });
+
+      const passed = saveDraft.mock.calls[0][1];
+      expect(passed.html).toBe(true);
+      expect(passed.subject).toBe('New subject');
+      expect(passed.body).toContain(`<h2>${payUrl}</h2>`);
+      expect(passed.textBody).toBeUndefined();
+      const text = textPlainBody(appendedRaw());
+      expect(text).toContain(payUrl);
+      expect(text).not.toContain(payUrl.toUpperCase());
     });
 
     it('regenerates the text alternative when the body changes', async () => {
+      vi.spyOn(service, 'fetchDraft').mockResolvedValue({
+        email: existingDraft(),
+        mailbox: 'Drafts',
+      });
       const saveDraft = vi.spyOn(service, 'saveDraft');
       const newBody = '<p>Updated <a href="https://example.com/pay">pay here</a></p>';
 
