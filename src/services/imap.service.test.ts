@@ -1137,10 +1137,11 @@ describe('ImapService', () => {
     });
   });
 
-  // A subject-only rebuild used to drop an explicit text/plain alternative:
-  // the HTML was copied across and saveDraft generated a new fallback.
-  // It then kept text simpleParser had synthesized from HTML-only mail,
-  // which uppercases headings and rewrites a URL in an <h2>.
+  // A subject-only rebuild keeps a text alternative only when the draft is a
+  // multipart/alternative pair (text/plain + text/html), including one nested
+  // under multipart/mixed next to an attachment. The kept bytes are that
+  // text/plain part. HTML-only mail, and a mixed text introduction beside
+  // HTML, are rebuilt by the converter so a heading URL keeps its case.
   describe('updateDraft plain-text alternative', () => {
     const explicitText = 'EXPLICIT PLAIN ALTERNATIVE - do not regenerate';
     const htmlBody = '<p>Hello <img alt="Logo" src="cid:logo"></p>';
@@ -1215,7 +1216,44 @@ describe('ImapService', () => {
       });
     }
 
-    it('keeps a real text/plain part when the body is not changed', async () => {
+    function alternativeDraft(plain: string, html: string): Buffer {
+      return draftMime([
+        'From: test@example.com',
+        'To: geof@example.com',
+        'Subject: Old subject',
+        'Message-ID: <draft@example.com>',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/alternative; boundary="b1"',
+        '',
+        '--b1',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        plain,
+        '--b1',
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        html,
+        '--b1--',
+        '',
+      ]);
+    }
+
+    it('keeps a multipart/alternative text part byte for byte', async () => {
+      primeDraft(alternativeDraft(explicitText, htmlBody));
+      const saveDraft = vi.spyOn(service, 'saveDraft');
+
+      await service.updateDraft('test', 7, { subject: 'New subject' });
+
+      const passed = saveDraft.mock.calls[0][1];
+      expect(passed.html).toBe(true);
+      expect(passed.subject).toBe('New subject');
+      expect(passed.textBody).toBe(explicitText);
+      const raw = appendedRaw();
+      expect(raw).toContain('Subject: New subject');
+      expect(textPlainBody(raw)).toBe(explicitText);
+    });
+
+    it('keeps that alternative when multipart/mixed only wraps an attachment', async () => {
       primeDraft(
         draftMime([
           'From: test@example.com',
@@ -1223,6 +1261,9 @@ describe('ImapService', () => {
           'Subject: Old subject',
           'Message-ID: <draft@example.com>',
           'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="m1"',
+          '',
+          '--m1',
           'Content-Type: multipart/alternative; boundary="b1"',
           '',
           '--b1',
@@ -1232,8 +1273,15 @@ describe('ImapService', () => {
           '--b1',
           'Content-Type: text/html; charset=utf-8',
           '',
-          htmlBody,
+          `<h2>${payUrl}</h2>`,
           '--b1--',
+          '--m1',
+          'Content-Type: application/pdf; name="lease.pdf"',
+          'Content-Disposition: attachment; filename="lease.pdf"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          'JVBERi0xLjQK',
+          '--m1--',
           '',
         ]),
       );
@@ -1241,17 +1289,44 @@ describe('ImapService', () => {
 
       await service.updateDraft('test', 7, { subject: 'New subject' });
 
-      expect(saveDraft).toHaveBeenCalledWith(
-        'test',
-        expect.objectContaining({
-          html: true,
-          textBody: explicitText,
-          subject: 'New subject',
-        }),
+      const passed = saveDraft.mock.calls[0][1];
+      expect(passed.textBody).toBe(explicitText);
+      expect(textPlainBody(appendedRaw())).toBe(explicitText);
+    });
+
+    it('regenerates a mixed text introduction beside HTML so a heading URL keeps its case', async () => {
+      primeDraft(
+        draftMime([
+          'From: test@example.com',
+          'To: geof@example.com',
+          'Subject: Old subject',
+          'Message-ID: <draft@example.com>',
+          'MIME-Version: 1.0',
+          'Content-Type: multipart/mixed; boundary="m1"',
+          '',
+          '--m1',
+          'Content-Type: text/plain; charset=utf-8',
+          '',
+          'Pay at the link below.',
+          '--m1',
+          'Content-Type: text/html; charset=utf-8',
+          '',
+          `<h2>${payUrl}</h2>`,
+          '--m1--',
+          '',
+        ]),
       );
-      const raw = appendedRaw();
-      expect(raw).toContain('Subject: New subject');
-      expect(textPlainBody(raw)).toContain(explicitText);
+      const saveDraft = vi.spyOn(service, 'saveDraft');
+
+      await service.updateDraft('test', 7, { subject: 'New subject' });
+
+      const passed = saveDraft.mock.calls[0][1];
+      expect(passed.html).toBe(true);
+      expect(passed.textBody).toBeUndefined();
+      expect(passed.body).toContain(`<h2>${payUrl}</h2>`);
+      const text = textPlainBody(appendedRaw());
+      expect(text).toContain(payUrl);
+      expect(text).not.toContain(payUrl.toUpperCase());
     });
 
     it('regenerates an HTML-only draft so a heading URL keeps its case', async () => {
