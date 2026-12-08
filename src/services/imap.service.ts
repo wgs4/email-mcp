@@ -5,7 +5,7 @@
  */
 
 import type { ImapFlow } from 'imapflow';
-import { simpleParser } from 'mailparser';
+import { MailParser, simpleParser } from 'mailparser';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import type { IConnectionManager } from '../connections/types.js';
 import { sanitizeMailboxName } from '../safety/validation.js';
@@ -28,6 +28,7 @@ import type {
   SenderStat,
 } from '../types/index.js';
 import { nonEmpty, RAW_CAP } from '../utils/body-format.js';
+import { buildBodyParts } from '../utils/mail-body.js';
 import { refoldParamHeaders } from '../utils/mime-headers.js';
 import type { AttachmentInput, ResolvedAttachment } from './attachment-resolver.js';
 import { resolveAttachments } from './attachment-resolver.js';
@@ -533,6 +534,128 @@ async function messageToEmail(msg: Record<string, unknown>): Promise<Email> {
     attachments: extractAttachmentMeta(msg.bodyStructure),
     headers,
   };
+}
+
+/**
+ * One node of the tree `MailParser` builds while it splits a message.
+ * `simpleParser` does not return this tree. `textContent` is that node's own
+ * decoded body. `parsed.text` is not: a text/plain sibling of HTML is joined
+ * with an HTML conversion that uppercases headings.
+ */
+interface MimeTreeNode {
+  contentType?: string;
+  textContent?: string;
+  children?: MimeTreeNode[];
+}
+
+interface DrainableStream {
+  read: () => unknown;
+  on: (event: 'readable' | 'end' | 'error', listener: (err?: unknown) => void) => void;
+}
+
+function contentTypeOf(node: MimeTreeNode): string {
+  return (node.contentType ?? '').toLowerCase();
+}
+
+/**
+ * The pair `buildBodyParts` writes: one text/plain part and one text/html
+ * part, and nothing else, as the direct children of multipart/alternative.
+ */
+function isAlternativePair(node: MimeTreeNode): boolean {
+  const children = node.children ?? [];
+  if (contentTypeOf(node) !== 'multipart/alternative' || children.length !== 2) return false;
+  const types = children.map(contentTypeOf).sort();
+  return types[0] === 'text/html' && types[1] === 'text/plain';
+}
+
+/**
+ * The alternative pair at the message root, or the one multipart/mixed
+ * child that is that pair (attachments sit beside it). Any other shape,
+ * including a text/plain part next to HTML, is not a pair.
+ */
+function alternativePairNode(root: MimeTreeNode | undefined): MimeTreeNode | undefined {
+  if (!root) return undefined;
+  if (isAlternativePair(root)) return root;
+  if (contentTypeOf(root) !== 'multipart/mixed') return undefined;
+  const pairs = (root.children ?? []).filter(isAlternativePair);
+  if (pairs.length !== 1) return undefined;
+  return pairs[0];
+}
+
+/** Decoded body of the pair's text/plain child. Blank is not an alternative. */
+function plainTextOfPair(pair: MimeTreeNode): string | undefined {
+  const plain = (pair.children ?? []).find((child) => contentTypeOf(child) === 'text/plain');
+  const text = plain?.textContent;
+  if (typeof text !== 'string' || text.trim() === '') return undefined;
+  return text;
+}
+
+/**
+ * MIME tree of `source`, or undefined when the bytes do not parse. Attachment
+ * bodies are drained so the parser can finish; they are not part of the tree
+ * walk the caller does.
+ */
+async function readMimeTree(source: Buffer): Promise<MimeTreeNode | undefined> {
+  return new Promise((resolve) => {
+    const parser = new MailParser();
+    let settled = false;
+    const finish = (root: MimeTreeNode | undefined): void => {
+      if (settled) return;
+      settled = true;
+      resolve(root);
+    };
+
+    let reading = false;
+    const readNext = (): void => {
+      reading = true;
+      let data = parser.read() as {
+        type?: string;
+        content?: DrainableStream;
+        release?: () => void;
+      } | null;
+      while (data !== null) {
+        if (data.type === 'attachment' && data.content) {
+          const { content, release } = data;
+          content.on('readable', () => {
+            let chunk = content.read();
+            while (chunk !== null) chunk = content.read();
+          });
+          content.on('end', () => {
+            release?.();
+            readNext();
+          });
+          content.on('error', () => {
+            finish(undefined);
+          });
+          return;
+        }
+        data = parser.read() as typeof data;
+      }
+      reading = false;
+    };
+
+    parser.on('readable', () => {
+      if (!reading) readNext();
+    });
+    parser.on('error', () => {
+      finish(undefined);
+    });
+    parser.on('end', () => {
+      const { tree } = parser as unknown as { tree?: MimeTreeNode | false };
+      finish(tree && typeof tree === 'object' ? tree : undefined);
+    });
+    parser.end(source);
+  });
+}
+
+/**
+ * Decoded text/plain child of a real multipart/alternative pair, or undefined
+ * when the draft is any other shape. Never returns mailparser's parsed.text.
+ */
+async function alternativeTextFromSource(source: Buffer): Promise<string | undefined> {
+  const pair = alternativePairNode(await readMimeTree(source));
+  if (!pair) return undefined;
+  return plainTextOfPair(pair);
 }
 
 // ---------------------------------------------------------------------------
@@ -2357,10 +2480,15 @@ export default class ImapService {
       cc?: string[];
       bcc?: string[];
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       inReplyTo?: string;
       attachments?: ResolvedAttachment[];
     },
   ): Promise<{ id: number; mailbox: string }> {
+    // Reject text_body without html before any IMAP append.
+    const bodyParts = buildBodyParts(options.body, !!options.html, options.textBody);
+
     const client = await this.connections.getImapClient(accountName);
     const account = this.connections.getAccount(accountName);
 
@@ -2380,7 +2508,7 @@ export default class ImapService {
       subject: options.subject,
       inReplyTo: options.inReplyTo,
       date: new Date(),
-      ...(options.html ? { html: options.body } : { text: options.body }),
+      ...bodyParts,
       ...(hasDraftAttachments ? { attachments: options.attachments } : {}),
     };
 
@@ -2458,10 +2586,15 @@ export default class ImapService {
       cc?: string[];
       bcc?: string[];
       html?: boolean;
+      /** Plain-text alternative. Only valid when html is true. */
+      textBody?: string;
       inReplyTo?: string;
       attachments?: AttachmentInput[];
     },
   ): Promise<{ id: number; mailbox: string }> {
+    // Reject text_body without html before attachment bytes are read.
+    buildBodyParts(options.body, !!options.html, options.textBody);
+
     let resolved: ResolvedAttachment[] = [];
 
     if (options.attachments && options.attachments.length > 0) {
@@ -2480,6 +2613,7 @@ export default class ImapService {
       cc: options.cc,
       bcc: options.bcc,
       html: options.html,
+      textBody: options.textBody,
       inReplyTo: options.inReplyTo,
       attachments: resolved,
     });
@@ -2656,6 +2790,19 @@ export default class ImapService {
       }
     }
 
+    // A non-body edit keeps a plain-text alternative only for the
+    // multipart/alternative pair this server writes (text/plain + text/html),
+    // alone or directly under multipart/mixed. The kept text is that
+    // text/plain part's decoded body. parsed.text is not safe: a mixed
+    // text/plain introduction beside HTML is joined with a conversion that
+    // uppercases headings. Every other shape leaves textBody unset so
+    // saveDraft rebuilds it. A new body makes the old text stale.
+    let textBody: string | undefined;
+    if (options.body === undefined && html) {
+      const source = await this.fetchDraftRaw(accountName, draftId, draftsPath);
+      textBody = await alternativeTextFromSource(source);
+    }
+
     // APPEND the new draft. On failure, the old draft stays intact.
     const newId = await this.saveDraft(accountName, {
       to,
@@ -2664,6 +2811,7 @@ export default class ImapService {
       cc,
       bcc,
       html,
+      textBody,
       inReplyTo,
       attachments: allAttachments,
     });

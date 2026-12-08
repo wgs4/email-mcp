@@ -8,6 +8,7 @@ import audit from '../safety/audit.js';
 
 import type ImapService from '../services/imap.service.js';
 import type SmtpService from '../services/smtp.service.js';
+import { buildBodyParts } from '../utils/mail-body.js';
 import { adaptAttachmentInput, attachmentInputSchema } from './attachment-input.js';
 
 // ---------------------------------------------------------------------------
@@ -38,7 +39,18 @@ export default function registerDraftTools(
       body: z.string().describe('Email body content'),
       cc: z.array(z.string().email()).optional().describe('CC recipients'),
       bcc: z.array(z.string().email()).optional().describe('BCC recipients'),
-      html: z.boolean().default(false).describe('Send as HTML (default: plain text)'),
+      html: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Send as HTML (default: plain text). An HTML send always includes a plain-text alternative.',
+        ),
+      text_body: z
+        .string()
+        .optional()
+        .describe(
+          'Plain-text alternative sent alongside an HTML body (html=true), so the message is multipart/alternative. Omit it and a plain-text version is generated from the HTML automatically. Not valid when html=false.',
+        ),
       in_reply_to: z.string().optional().describe('Message-ID for threading (from get_email)'),
       attachments: z
         .array(attachmentInputSchema)
@@ -53,8 +65,22 @@ export default function registerDraftTools(
         ),
     },
     { readOnlyHint: false, destructiveHint: false },
-    async ({ account, to, subject, body, cc, bcc, html, in_reply_to: inReplyTo, attachments }) => {
+    async ({
+      account,
+      to,
+      subject,
+      body,
+      cc,
+      bcc,
+      html,
+      text_body: textBody,
+      in_reply_to: inReplyTo,
+      attachments,
+    }) => {
       try {
+        // text_body without html throws here, before attachments are resolved or the draft is saved.
+        buildBodyParts(body, !!html, textBody);
+
         const result = await imapService.saveDraftWithAttachments(account, {
           to,
           subject,
@@ -62,6 +88,7 @@ export default function registerDraftTools(
           cc,
           bcc,
           html,
+          textBody,
           inReplyTo,
           attachments: attachments?.map(adaptAttachmentInput),
         });

@@ -1043,10 +1043,10 @@ Privacy, the sudo rule, limits and performance are in **[docs/maildir-search.md]
 
 | Tool | Description |
 |------|-------------|
-| `send_email` | Send a new email (plain text or HTML, CC/BCC, attachments). Optional threading via `inReplyTo` / `references`, or `replyToEmailId` (+ `replyToMailbox`, default INBOX) to set In-Reply-To and References. Subject is left unchanged. |
-| `reply_email` | Reply with proper threading (In-Reply-To, References) |
+| `send_email` | Send a new email (plain text or HTML, CC/BCC, attachments). Optional threading via `inReplyTo` / `references`, or `replyToEmailId` (+ `replyToMailbox`, default INBOX) to set In-Reply-To and References. Subject is left unchanged. When `html` is true, a plain-text alternative is always included (`text_body` overrides the auto-generated text; omit it and one is generated from the HTML). Not valid when `html` is false. |
+| `reply_email` | Reply with proper threading (In-Reply-To, References). When `html` is true, a plain-text alternative is always included (`text_body` overrides the auto-generated text; omit it and one is generated from the HTML). Not valid when `html` is false. |
 | `forward_email` | Forward with original content quoted |
-| `save_draft` | Save an email draft to the Drafts folder |
+| `save_draft` | Save an email draft to the Drafts folder. When `html` is true, a plain-text alternative is always included (`text_body` overrides the auto-generated text; omit it and one is generated from the HTML). Not valid when `html` is false. |
 | `send_draft` | Send an existing draft and remove from Drafts |
 | `apply_template` | Apply a template with variable substitution |
 | `schedule_email` | Schedule an email for future delivery |
